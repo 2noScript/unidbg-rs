@@ -125,6 +125,78 @@ pub trait Jni {
         None
     }
 
+    fn get_int_field(
+        &mut self,
+        _vm: &DalvikVM,
+        _obj: &DvmObject,
+        _field: &DvmField,
+    ) -> i32 {
+        0
+    }
+
+    fn get_static_int_field(
+        &mut self,
+        _vm: &DalvikVM,
+        _class: &DvmClass,
+        _field: &DvmField,
+    ) -> i32 {
+        0
+    }
+
+    fn get_long_field(
+        &mut self,
+        _vm: &DalvikVM,
+        _obj: &DvmObject,
+        _field: &DvmField,
+    ) -> i64 {
+        0
+    }
+
+    fn get_static_long_field(
+        &mut self,
+        _vm: &DalvikVM,
+        _class: &DvmClass,
+        _field: &DvmField,
+    ) -> i64 {
+        0
+    }
+
+    fn get_boolean_field(
+        &mut self,
+        _vm: &DalvikVM,
+        _obj: &DvmObject,
+        _field: &DvmField,
+    ) -> bool {
+        false
+    }
+
+    fn get_static_boolean_field(
+        &mut self,
+        _vm: &DalvikVM,
+        _class: &DvmClass,
+        _field: &DvmField,
+    ) -> bool {
+        false
+    }
+
+    fn set_object_field(
+        &mut self,
+        _vm: &DalvikVM,
+        _obj: &DvmObject,
+        _field: &DvmField,
+        _value: Option<&DvmObject>,
+    ) {
+    }
+
+    fn set_int_field(
+        &mut self,
+        _vm: &DalvikVM,
+        _obj: &DvmObject,
+        _field: &DvmField,
+        _value: i32,
+    ) {
+    }
+
     fn new_object_v(
         &mut self,
         _vm: &DalvikVM,

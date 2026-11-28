@@ -540,3 +540,94 @@ fn real_arm64_libtmessages_jni_onload_and_register_natives() {
         "expected libtmessages.29.so JNI_OnLoad to call RegisterNatives"
     );
 }
+
+#[test]
+fn real_arm64_dladdr_dl_iterate_phdr_and_labeled_maps() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use unidbg_api::emulator::Emulator;
+
+    let res_dir = android_resources_dir();
+    let libc_path = res_dir.join("sdk23/lib64/libc.so");
+    let backend = Box::new(UnicornBackend::new(Arch::Arm64, ArmMode::Arm64).unwrap());
+
+    let mut emu = AndroidEmulatorBuilder::for_64_bit()
+        .resolver(AndroidResolver::new(23, Arch::Arm64, res_dir))
+        .build(backend)
+        .unwrap();
+
+    let libc = emu.load_library(libc_path, true).unwrap();
+    let strlen_addr = libc.find_symbol_addr("strlen").unwrap();
+
+    let labeled = emu.core().memory().labeled_memory_maps();
+    emu.fs().borrow_mut().update_labeled_maps(labeled);
+    let maps_raw = emu.fs().borrow().format_maps();
+    let maps = String::from_utf8_lossy(&maps_raw);
+    assert!(maps.contains("libc.so"), "expected labeled libc.so in /proc/self/maps:\n{maps}");
+
+    let scratch = emu.core_mut().mmap(0, 0x1000, MemoryPerm::READ | MemoryPerm::WRITE).unwrap();
+    let info_ptr = scratch;
+    let sym_ptr = scratch + 0x100;
+    UnidbgPointer::new(sym_ptr, 8)
+        .write_cstr(emu.core_mut().backend_mut(), "strlen")
+        .unwrap();
+
+    // Handle-scoped dlsym(libc.base, "strlen") works; nonexistent symbol returns 0
+    let dlsym_addr = emu.find_symbol("dlsym").unwrap();
+    assert_eq!(emu.call_function(dlsym_addr, &[libc.base, sym_ptr]).unwrap(), strlen_addr);
+    let missing_ptr = scratch + 0x140;
+    UnidbgPointer::new(missing_ptr, 8)
+        .write_cstr(emu.core_mut().backend_mut(), "__nonexistent_symbol__")
+        .unwrap();
+    assert_eq!(emu.call_function(dlsym_addr, &[libc.base, missing_ptr]).unwrap(), 0);
+
+    // dladdr(strlen_addr, &Dl_info) resolves fname + fbase + saddr
+    let dladdr_addr = emu.find_symbol("dladdr").unwrap();
+    let ok = emu.call_function(dladdr_addr, &[strlen_addr, info_ptr]).unwrap();
+    assert_eq!(ok, 1);
+    let fbase = UnidbgPointer::new(info_ptr + 8, 8)
+        .read_pointer(emu.core().backend())
+        .unwrap()
+        .addr();
+    let fname_ptr = UnidbgPointer::new(info_ptr, 8)
+        .read_pointer(emu.core().backend())
+        .unwrap()
+        .addr();
+    let fname = UnidbgPointer::new(fname_ptr, 8)
+        .read_cstr(emu.core().backend())
+        .unwrap();
+    assert_eq!(fbase, libc.base);
+    assert!(fname.contains("libc.so"), "unexpected dladdr fname={fname}");
+
+    // dlerror() -> NULL, dlclose() -> 0
+    let dlerror_addr = emu.find_symbol("dlerror").unwrap();
+    let dlclose_addr = emu.find_symbol("dlclose").unwrap();
+    assert_eq!(emu.call_function(dlerror_addr, &[]).unwrap(), 0);
+    assert_eq!(emu.call_function(dlclose_addr, &[libc.base]).unwrap(), 0);
+
+    // dl_iterate_phdr iterates loaded modules and calls callback with dl_phdr_info64
+    let cb_page = emu.core_mut().mmap(0, 0x1000, MemoryPerm::READ | MemoryPerm::EXEC).unwrap();
+    // mov w0, #0; ret
+    let mut cb_code = Vec::new();
+    cb_code.extend_from_slice(&0x5280_0000u32.to_le_bytes());
+    cb_code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes());
+    emu.core_mut().backend_mut().mem_write(cb_page, &cb_code).unwrap();
+
+    let count = Arc::new(AtomicUsize::new(0));
+    let count_clone = count.clone();
+    emu.core_mut()
+        .backend_mut()
+        .hook_add_code(
+            cb_page,
+            cb_page + 4,
+            Box::new(move |_addr, _sz| {
+                count_clone.fetch_add(1, Ordering::SeqCst);
+            }),
+        )
+        .unwrap();
+
+    let dl_iter_addr = emu.find_symbol("dl_iterate_phdr").unwrap();
+    let iter_ret = emu.call_function(dl_iter_addr, &[cb_page, 0x1234]).unwrap();
+    assert_eq!(iter_ret, 0);
+    assert!(count.load(Ordering::SeqCst) >= 2, "expected callback for each loaded module");
+}

@@ -13,8 +13,10 @@ pub struct LinuxModule {
     pub phentsize: u16,
     pub needed: Vec<String>,
     pub init_functions: Vec<u64>,
+    pub irelative_relocs: Vec<(u64, u64)>,
     pub symbols: HashMap<String, u64>,
     pub plt_got: HashMap<String, u64>,
+    pub path: Option<String>,
 }
 
 impl LinuxModule {

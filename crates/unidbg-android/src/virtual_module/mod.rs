@@ -1,6 +1,5 @@
 use crate::emulator::AndroidEmulator;
-use unidbg_api::arm::backend::{Arm64Reg, ArmReg, Backend};
-use unidbg_api::arm::Arch;
+use unidbg_api::arm::backend::Backend;
 use unidbg_api::error::Result;
 use unidbg_api::memory::MemoryManager;
 use unidbg_api::svc::{Svc, SvcResult};
@@ -78,12 +77,6 @@ pub struct SystemProperties;
 
 impl SystemProperties {
     pub fn register(emu: &mut AndroidEmulator) -> Result<()> {
-        let arch = if emu.loader().borrow().find_symbol("dlsym").is_some() {
-            Arch::Arm64
-        } else {
-            Arch::Arm64
-        };
-        let _ = arch;
         let find_addr = emu
             .core_mut()
             .register_svc(Box::new(VirtualStubSvc("__system_property_find", 0)))?;
@@ -93,7 +86,6 @@ impl SystemProperties {
         let mut l = emu.loader().borrow_mut();
         l.register_hook_symbol("__system_property_find", find_addr);
         l.register_hook_symbol("__system_property_read", read_addr);
-        let _ = (Arm64Reg::X0, ArmReg::R0);
         Ok(())
     }
 }

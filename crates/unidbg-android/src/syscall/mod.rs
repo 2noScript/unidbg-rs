@@ -3,6 +3,7 @@ pub mod arm64;
 
 use crate::fs::LinuxFileSystem;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use unidbg_api::arm::backend::{Arm64Reg, ArmReg, Backend, MemoryPerm};
 use unidbg_api::arm::Arch;
@@ -10,11 +11,23 @@ use unidbg_api::error::{Result, UnidbgError};
 use unidbg_api::file::FileSystem;
 use unidbg_api::memory::{Memory, MemoryManager};
 use unidbg_api::pointer::UnidbgPointer;
+use unidbg_api::signal::SigSet;
 use unidbg_api::spi::SyscallHandler;
 
 const PROT_READ: u64 = 1;
 const PROT_WRITE: u64 = 2;
 const PROT_EXEC: u64 = 4;
+const MAP_FIXED: u64 = 0x10;
+const MAP_ANONYMOUS: u64 = 0x20;
+const AT_FDCWD: i32 = -100;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct SigAction {
+    pub handler: u64,
+    pub flags: u64,
+    pub restorer: u64,
+    pub mask: u64,
+}
 
 /// A queued thread created via `clone` (`pthread_create`).
 #[derive(Debug, Clone)]
@@ -34,6 +47,8 @@ pub struct AndroidSyscallHandler {
     tid: u32,
     pub(crate) pending_threads: Rc<RefCell<Vec<ClonedThread>>>,
     pub(crate) in_spawned_thread: Rc<RefCell<bool>>,
+    pub(crate) sig_mask: SigSet,
+    pub(crate) sig_actions: HashMap<i32, SigAction>,
 }
 
 impl AndroidSyscallHandler {
@@ -45,6 +60,8 @@ impl AndroidSyscallHandler {
             tid: pid,
             pending_threads: Rc::new(RefCell::new(Vec::new())),
             in_spawned_thread: Rc::new(RefCell::new(false)),
+            sig_mask: SigSet::default(),
+            sig_actions: HashMap::new(),
         }
     }
 
@@ -62,6 +79,8 @@ impl AndroidSyscallHandler {
             tid: pid,
             pending_threads,
             in_spawned_thread,
+            sig_mask: SigSet::default(),
+            sig_actions: HashMap::new(),
         }
     }
 
@@ -107,10 +126,16 @@ impl AndroidSyscallHandler {
         Ok(n as i64)
     }
 
-    pub(crate) fn sys_openat(&mut self, backend: &dyn Backend, memory: &MemoryManager, _dirfd: i32, path_addr: u64, oflags: u32) -> Result<i64> {
-        let path = UnidbgPointer::new(path_addr, self.ptr_size()).read_cstr(backend)?;
+    pub(crate) fn sys_openat(&mut self, backend: &dyn Backend, memory: &MemoryManager, dirfd: i32, path_addr: u64, oflags: u32) -> Result<i64> {
+        let mut path = UnidbgPointer::new(path_addr, self.ptr_size()).read_cstr(backend)?;
+        if !path.starts_with('/') && dirfd != AT_FDCWD {
+            return Ok(-9); // -EBADF
+        }
+        if path.is_empty() {
+            path = ".".to_string();
+        }
         let mut fs = self.fs.borrow_mut();
-        fs.update_maps(memory.memory_maps());
+        fs.update_labeled_maps(memory.labeled_memory_maps());
         let fd = fs.open(&path, oflags)?;
         Ok(fd as i64)
     }
@@ -128,9 +153,260 @@ impl AndroidSyscallHandler {
         io.lseek(offset, whence)
     }
 
-    pub(crate) fn sys_mmap(&mut self, backend: &mut dyn Backend, memory: &mut MemoryManager, addr: u64, len: usize, prot: u64) -> Result<i64> {
-        let mapped = memory.mmap(backend, addr, len, Self::prot_to_perm(prot))?;
+    pub(crate) fn sys_mmap(
+        &mut self,
+        backend: &mut dyn Backend,
+        memory: &mut MemoryManager,
+        addr: u64,
+        len: usize,
+        prot: u64,
+        flags: u64,
+        fd: i32,
+        offset: u64,
+    ) -> Result<i64> {
+        let fixed = (flags & MAP_FIXED) != 0;
+        let mapped = memory.mmap_with_flags(backend, addr, len, Self::prot_to_perm(prot), fixed)?;
+        let is_anon = (flags & MAP_ANONYMOUS) != 0 || fd < 0;
+        if !is_anon {
+            let mut fs = self.fs.borrow_mut();
+            if let Some(io) = fs.get(fd) {
+                let saved = io.lseek(0, 1).unwrap_or(0);
+                let _ = io.lseek(offset as i64, 0);
+                let mut buf = vec![0u8; len];
+                let n = io.read(&mut buf)?;
+                if n > 0 {
+                    backend.mem_write(mapped, &buf[..n])?;
+                }
+                if saved >= 0 {
+                    let _ = io.lseek(saved, 0);
+                }
+            }
+        }
         Ok(mapped as i64)
+    }
+
+    pub(crate) fn sys_mremap(
+        &mut self,
+        backend: &mut dyn Backend,
+        memory: &mut MemoryManager,
+        old_addr: u64,
+        old_size: usize,
+        new_size: usize,
+        flags: u64,
+        new_addr: u64,
+    ) -> Result<i64> {
+        if old_size == 0 || new_size == 0 {
+            return Ok(-22); // -EINVAL
+        }
+        const MREMAP_FIXED: u64 = 2;
+        let mut old_data = vec![0u8; old_size];
+        if backend.mem_read(old_addr, &mut old_data).is_err() {
+            return Ok(-14); // -EFAULT
+        }
+        let perm = memory
+            .memory_maps()
+            .into_iter()
+            .find(|m| old_addr >= m.base && old_addr < m.base + m.size as u64)
+            .map(|m| m.perm)
+            .unwrap_or(MemoryPerm::READ | MemoryPerm::WRITE);
+        memory.munmap(backend, old_addr, old_size)?;
+        let target = if (flags & MREMAP_FIXED) != 0 {
+            memory.mmap_with_flags(backend, new_addr, new_size, perm, true)?
+        } else {
+            memory.mmap_with_flags(backend, 0, new_size, perm, false)?
+        };
+        let copy_len = old_size.min(new_size);
+        backend.mem_write(target, &old_data[..copy_len])?;
+        Ok(target as i64)
+    }
+
+    pub(crate) fn sys_writev(&mut self, backend: &dyn Backend, fd: i32, iov_addr: u64, iovcnt: usize) -> Result<i64> {
+        let ptr_sz = self.ptr_size();
+        let mut total = 0usize;
+        for i in 0..iovcnt.min(1024) {
+            let entry = iov_addr + (i * ptr_sz * 2) as u64;
+            let base = UnidbgPointer::new(entry, ptr_sz).read_pointer(backend)?.addr();
+            let len = UnidbgPointer::new(entry + ptr_sz as u64, ptr_sz)
+                .read_pointer(backend)?
+                .addr() as usize;
+            if len > 0 && base != 0 {
+                let mut tmp = vec![0u8; len];
+                backend.mem_read(base, &mut tmp)?;
+                let mut fs = self.fs.borrow_mut();
+                let Some(io) = fs.get(fd) else {
+                    return Ok(-9);
+                };
+                total += io.write(&tmp)?;
+            }
+        }
+        Ok(total as i64)
+    }
+
+    pub(crate) fn sys_readlinkat(&mut self, backend: &mut dyn Backend, dirfd: i32, path_addr: u64, buf_addr: u64, bufsiz: usize) -> Result<i64> {
+        if dirfd != AT_FDCWD {
+            return Ok(-9);
+        }
+        let path = UnidbgPointer::new(path_addr, self.ptr_size()).read_cstr(backend)?;
+        let resolved = match path.as_str() {
+            "/proc/self/exe" => {
+                format!("/data/app/{}-1/base.apk", self.fs.borrow().proc_name())
+            }
+            p if p.starts_with("/proc/self/fd/") => p.to_string(),
+            _ => return Ok(-22), // -EINVAL (not a symlink)
+        };
+        let bytes = resolved.as_bytes();
+        let n = bytes.len().min(bufsiz);
+        if n > 0 && buf_addr != 0 {
+            backend.mem_write(buf_addr, &bytes[..n])?;
+        }
+        Ok(n as i64)
+    }
+
+    pub(crate) fn sys_getcwd(&self, backend: &mut dyn Backend, buf_addr: u64, size: usize) -> Result<i64> {
+        let cwd = b"/\0";
+        if size < cwd.len() || buf_addr == 0 {
+            return Ok(-34); // -ERANGE
+        }
+        backend.mem_write(buf_addr, cwd)?;
+        Ok(buf_addr as i64)
+    }
+
+    pub(crate) fn sys_statfs64(&self, backend: &mut dyn Backend, buf_addr: u64) -> Result<i64> {
+        if buf_addr == 0 {
+            return Ok(-14);
+        }
+        let sz = if self.arch == Arch::Arm64 { 120 } else { 84 };
+        let mut buf = vec![0u8; sz];
+        // f_type = EXT4_SUPER_MAGIC (0xef53), f_bsize = 4096
+        buf[0..4].copy_from_slice(&0xef53u32.to_le_bytes());
+        if self.arch == Arch::Arm64 {
+            buf[8..16].copy_from_slice(&4096u64.to_le_bytes());
+            buf[16..24].copy_from_slice(&1024_000u64.to_le_bytes());
+            buf[24..32].copy_from_slice(&512_000u64.to_le_bytes());
+            buf[32..40].copy_from_slice(&512_000u64.to_le_bytes());
+        } else {
+            buf[4..8].copy_from_slice(&4096u32.to_le_bytes());
+        }
+        backend.mem_write(buf_addr, &buf)?;
+        Ok(0)
+    }
+
+    pub(crate) fn sys_getdents64(&mut self, backend: &mut dyn Backend, fd: i32, dirp: u64, count: usize) -> Result<i64> {
+        let entries = {
+            let mut fs = self.fs.borrow_mut();
+            let Some(io) = fs.get(fd) else {
+                return Ok(-9);
+            };
+            if !io.is_dir() {
+                return Ok(-20); // -ENOTDIR
+            }
+            io.read_dir_entries()
+        };
+        let mut out = Vec::new();
+        let mut off = 1u64;
+        for (idx, (name, is_dir)) in entries.into_iter().enumerate() {
+            let reclen = ((19 + name.len() + 1 + 7) & !7) as u16;
+            if out.len() + (reclen as usize) > count {
+                break;
+            }
+            let d_ino = (idx as u64) + 1;
+            let d_type: u8 = if is_dir { 4 } else { 8 };
+            let mut rec = vec![0u8; reclen as usize];
+            rec[0..8].copy_from_slice(&d_ino.to_le_bytes());
+            rec[8..16].copy_from_slice(&off.to_le_bytes());
+            rec[16..18].copy_from_slice(&reclen.to_le_bytes());
+            rec[18] = d_type;
+            rec[19..19 + name.len()].copy_from_slice(name.as_bytes());
+            out.extend_from_slice(&rec);
+            off += 1;
+        }
+        if !out.is_empty() && dirp != 0 {
+            backend.mem_write(dirp, &out)?;
+        }
+        Ok(out.len() as i64)
+    }
+
+    pub(crate) fn sys_dup(&mut self, oldfd: i32, newfd: Option<i32>) -> i64 {
+        self.fs.borrow_mut().dup_fd(oldfd, newfd) as i64
+    }
+
+    pub(crate) fn sys_fcntl(&mut self, fd: i32, cmd: i32, arg: u64) -> i64 {
+        match cmd {
+            0 /* F_DUPFD */ | 1030 /* F_DUPFD_CLOEXEC */ => {
+                self.fs.borrow_mut().dup_fd(fd, None) as i64
+            }
+            1 /* F_GETFD */ | 3 /* F_GETFL */ => 0,
+            2 /* F_SETFD */ | 4 /* F_SETFL */ => 0,
+            _ => {
+                let _ = arg;
+                0
+            }
+        }
+    }
+
+    pub(crate) fn sys_rt_sigaction(&mut self, backend: &mut dyn Backend, signum: i32, act_addr: u64, oldact_addr: u64) -> Result<i64> {
+        if !(1..=64).contains(&signum) {
+            return Ok(-22);
+        }
+        let ptr_sz = self.ptr_size();
+        if oldact_addr != 0 {
+            let prev = self.sig_actions.get(&signum).copied().unwrap_or_default();
+            if ptr_sz == 8 {
+                let mut buf = [0u8; 32];
+                buf[0..8].copy_from_slice(&prev.handler.to_le_bytes());
+                buf[8..16].copy_from_slice(&prev.flags.to_le_bytes());
+                buf[16..24].copy_from_slice(&prev.restorer.to_le_bytes());
+                buf[24..32].copy_from_slice(&prev.mask.to_le_bytes());
+                backend.mem_write(oldact_addr, &buf)?;
+            } else {
+                let mut buf = [0u8; 20];
+                buf[0..4].copy_from_slice(&(prev.handler as u32).to_le_bytes());
+                buf[12..16].copy_from_slice(&(prev.flags as u32).to_le_bytes());
+                buf[16..20].copy_from_slice(&(prev.restorer as u32).to_le_bytes());
+                backend.mem_write(oldact_addr, &buf)?;
+            }
+        }
+        if act_addr != 0 {
+            let action = if ptr_sz == 8 {
+                let mut buf = [0u8; 32];
+                backend.mem_read(act_addr, &mut buf)?;
+                SigAction {
+                    handler: u64::from_le_bytes(buf[0..8].try_into().unwrap()),
+                    flags: u64::from_le_bytes(buf[8..16].try_into().unwrap()),
+                    restorer: u64::from_le_bytes(buf[16..24].try_into().unwrap()),
+                    mask: u64::from_le_bytes(buf[24..32].try_into().unwrap()),
+                }
+            } else {
+                let mut buf = [0u8; 20];
+                backend.mem_read(act_addr, &mut buf)?;
+                SigAction {
+                    handler: u32::from_le_bytes(buf[0..4].try_into().unwrap()) as u64,
+                    flags: u32::from_le_bytes(buf[12..16].try_into().unwrap()) as u64,
+                    restorer: u32::from_le_bytes(buf[16..20].try_into().unwrap()) as u64,
+                    mask: 0,
+                }
+            };
+            self.sig_actions.insert(signum, action);
+        }
+        Ok(0)
+    }
+
+    pub(crate) fn sys_rt_sigprocmask(&mut self, backend: &mut dyn Backend, how: i32, set_addr: u64, oldset_addr: u64) -> Result<i64> {
+        if oldset_addr != 0 {
+            backend.mem_write(oldset_addr, &self.sig_mask.0.to_le_bytes())?;
+        }
+        if set_addr != 0 {
+            let mut b = [0u8; 8];
+            backend.mem_read(set_addr, &mut b)?;
+            let mask = u64::from_le_bytes(b);
+            match how {
+                0 => self.sig_mask.0 |= mask,  // SIG_BLOCK
+                1 => self.sig_mask.0 &= !mask, // SIG_UNBLOCK
+                2 => self.sig_mask.0 = mask,   // SIG_SETMASK
+                _ => {}
+            }
+        }
+        Ok(0)
     }
 
     pub(crate) fn sys_mprotect(&mut self, backend: &mut dyn Backend, memory: &mut MemoryManager, addr: u64, len: usize, prot: u64) -> Result<i64> {
@@ -200,51 +476,81 @@ impl AndroidSyscallHandler {
         let Some(io) = fs.get(fd) else {
             return Ok(-9); // -EBADF
         };
-        let st_size = match io.lseek(0, 1) {
-            Ok(cur) if cur >= 0 => {
-                let end = io.lseek(0, 2).unwrap_or(0).max(0) as u64;
-                let _ = io.lseek(cur, 0);
-                end
+        let is_dir = io.is_dir();
+        let st_size = if is_dir {
+            4096
+        } else {
+            match io.lseek(0, 1) {
+                Ok(cur) if cur >= 0 => {
+                    let end = io.lseek(0, 2).unwrap_or(0).max(0) as u64;
+                    let _ = io.lseek(cur, 0);
+                    end
+                }
+                _ => 0,
             }
-            _ => 0,
         };
-        Self::write_arm64_stat(backend, stat_addr, st_size, 0o100644)?;
+        let st_mode = if is_dir { 0o040755 } else { 0o100644 };
+        self.write_stat(backend, stat_addr, st_size, st_mode)?;
         Ok(0)
     }
 
-    pub(crate) fn sys_newfstatat(&mut self, backend: &mut dyn Backend, _dirfd: i32, path_addr: u64, stat_addr: u64) -> Result<i64> {
-        let path = UnidbgPointer::new(path_addr, self.ptr_size()).read_cstr(backend)?;
+    pub(crate) fn sys_newfstatat(&mut self, backend: &mut dyn Backend, dirfd: i32, path_addr: u64, stat_addr: u64) -> Result<i64> {
+        let mut path = UnidbgPointer::new(path_addr, self.ptr_size()).read_cstr(backend)?;
+        if !path.starts_with('/') && dirfd != AT_FDCWD {
+            return Ok(-9);
+        }
+        if path.is_empty() {
+            path = ".".to_string();
+        }
         let mut fs = self.fs.borrow_mut();
         let fd = fs.open(&path, 0)?;
         if fd < 0 {
             return Ok(fd as i64);
         }
-        let st_size = if let Some(io) = fs.get(fd) {
-            io.lseek(0, 2).unwrap_or(0).max(0) as u64
+        let (is_dir, st_size) = if let Some(io) = fs.get(fd) {
+            let d = io.is_dir();
+            let sz = if d { 4096 } else { io.lseek(0, 2).unwrap_or(0).max(0) as u64 };
+            (d, sz)
         } else {
-            0
+            (false, 0)
         };
         let _ = fs.close(fd);
-        Self::write_arm64_stat(backend, stat_addr, st_size, 0o100644)?;
+        let st_mode = if is_dir { 0o040755 } else { 0o100644 };
+        self.write_stat(backend, stat_addr, st_size, st_mode)?;
         Ok(0)
     }
 
-    fn write_arm64_stat(backend: &mut dyn Backend, stat_addr: u64, st_size: u64, st_mode: u32) -> Result<()> {
+    fn write_stat(&self, backend: &mut dyn Backend, stat_addr: u64, st_size: u64, st_mode: u32) -> Result<()> {
         if stat_addr == 0 {
             return Ok(());
         }
-        let mut buf = [0u8; 128];
-        buf[0x00..0x08].copy_from_slice(&1u64.to_le_bytes()); // st_dev
-        buf[0x08..0x10].copy_from_slice(&1u64.to_le_bytes()); // st_ino
-        buf[0x10..0x14].copy_from_slice(&st_mode.to_le_bytes()); // st_mode
-        buf[0x14..0x18].copy_from_slice(&1u32.to_le_bytes()); // st_nlink
-        buf[0x18..0x1c].copy_from_slice(&1000u32.to_le_bytes()); // st_uid
-        buf[0x1c..0x20].copy_from_slice(&1000u32.to_le_bytes()); // st_gid
-        buf[0x30..0x38].copy_from_slice(&st_size.to_le_bytes()); // st_size
-        buf[0x38..0x3c].copy_from_slice(&4096i32.to_le_bytes()); // st_blksize
         let blocks = (st_size + 511) / 512;
-        buf[0x40..0x48].copy_from_slice(&blocks.to_le_bytes()); // st_blocks
-        backend.mem_write(stat_addr, &buf)
+        if self.arch == Arch::Arm64 {
+            let mut buf = [0u8; 128];
+            buf[0x00..0x08].copy_from_slice(&1u64.to_le_bytes()); // st_dev
+            buf[0x08..0x10].copy_from_slice(&1u64.to_le_bytes()); // st_ino
+            buf[0x10..0x14].copy_from_slice(&st_mode.to_le_bytes()); // st_mode
+            buf[0x14..0x18].copy_from_slice(&1u32.to_le_bytes()); // st_nlink
+            buf[0x18..0x1c].copy_from_slice(&1000u32.to_le_bytes()); // st_uid
+            buf[0x1c..0x20].copy_from_slice(&1000u32.to_le_bytes()); // st_gid
+            buf[0x30..0x38].copy_from_slice(&st_size.to_le_bytes()); // st_size
+            buf[0x38..0x3c].copy_from_slice(&4096i32.to_le_bytes()); // st_blksize
+            buf[0x40..0x48].copy_from_slice(&blocks.to_le_bytes()); // st_blocks
+            backend.mem_write(stat_addr, &buf)
+        } else {
+            // ARM32 EABI struct stat64 (104 bytes)
+            let mut buf = [0u8; 104];
+            buf[0x00..0x08].copy_from_slice(&1u64.to_le_bytes()); // st_dev
+            buf[0x10..0x14].copy_from_slice(&st_mode.to_le_bytes()); // st_mode
+            buf[0x14..0x18].copy_from_slice(&1u32.to_le_bytes()); // st_nlink
+            buf[0x18..0x1c].copy_from_slice(&1000u32.to_le_bytes()); // st_uid
+            buf[0x1c..0x20].copy_from_slice(&1000u32.to_le_bytes()); // st_gid
+            buf[0x30..0x38].copy_from_slice(&st_size.to_le_bytes()); // st_size
+            buf[0x38..0x3c].copy_from_slice(&4096u32.to_le_bytes()); // st_blksize
+            buf[0x40..0x48].copy_from_slice(&blocks.to_le_bytes()); // st_blocks
+            buf[0x60..0x68].copy_from_slice(&1u64.to_le_bytes()); // st_ino
+            backend.mem_write(stat_addr, &buf)
+        }
     }
 
     pub(crate) fn next_tid(&mut self) -> u32 {

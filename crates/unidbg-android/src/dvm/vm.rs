@@ -36,7 +36,25 @@ pub struct DalvikState {
     methods: HashMap<i64, DvmMethod>,
     fields: HashMap<i64, DvmField>,
     pub registered_natives: HashMap<(String, String, String), u64>,
+    pub pending_exception: Option<i64>,
     pub verbose: bool,
+}
+
+#[derive(Clone, Copy)]
+enum CallArgKind {
+    Variadic,
+    VaList,
+    Array,
+}
+
+impl CallArgKind {
+    fn read_args(self, arch: Arch, backend: &dyn Backend, arg3: u64, sig: &str) -> Result<Vec<crate::dvm::var_arg::JniArg>> {
+        match self {
+            CallArgKind::VaList => VaList::read(arch, backend, arg3, sig),
+            CallArgKind::Array => VaList::read_array(backend, arg3, sig),
+            CallArgKind::Variadic => VaList::read_variadic(arch, backend, 3, sig),
+        }
+    }
 }
 
 impl DalvikState {
@@ -55,6 +73,7 @@ impl DalvikState {
             methods: HashMap::new(),
             fields: HashMap::new(),
             registered_natives: HashMap::new(),
+            pending_exception: None,
             verbose: false,
         }
     }
@@ -220,8 +239,12 @@ impl DalvikVM {
 
         set_env(4, Box::new(JniConstSvc("GetVersion", JNI_VERSION_1_6 as u64)))?;
         set_env(6, Box::new(FindClassSvc(vm.clone())))?;
+        set_env(9, Box::new(ToReflectedMethodSvc(state.clone())))?;
         set_env(10, Box::new(GetSuperclassSvc(state.clone())))?;
-        set_env(17, Box::new(JniZeroSvc("ExceptionClear")))?;
+        set_env(13, Box::new(ThrowSvc(state.clone())))?;
+        set_env(14, Box::new(ThrowNewSvc(state.clone())))?;
+        set_env(15, Box::new(ExceptionOccurredSvc(state.clone())))?;
+        set_env(17, Box::new(ExceptionClearSvc(state.clone())))?;
         set_env(19, Box::new(JniConstSvc("PushLocalFrame", JNI_OK as u64)))?;
         set_env(20, Box::new(PopLocalFrameSvc(state.clone())))?;
         set_env(21, Box::new(NewGlobalRefSvc(state.clone())))?;
@@ -229,24 +252,57 @@ impl DalvikVM {
         set_env(23, Box::new(DeleteLocalRefSvc))?;
         set_env(24, Box::new(IsSameObjectSvc(state.clone())))?;
         set_env(26, Box::new(JniConstSvc("EnsureLocalCapacity", JNI_OK as u64)))?;
-        set_env(29, Box::new(NewObjectVSvc(vm.clone())))?;
+        set_env(28, Box::new(NewObjectVSvc(vm.clone(), CallArgKind::Variadic)))?;
+        set_env(29, Box::new(NewObjectVSvc(vm.clone(), CallArgKind::VaList)))?;
+        set_env(30, Box::new(NewObjectVSvc(vm.clone(), CallArgKind::Array)))?;
         set_env(31, Box::new(GetObjectClassSvc(state.clone())))?;
         set_env(33, Box::new(GetMethodIDSvc(state.clone())))?;
-        set_env(35, Box::new(CallObjectMethodVSvc(vm.clone(), false)))?;
-        set_env(38, Box::new(CallBooleanMethodVSvc(vm.clone(), false)))?;
-        set_env(50, Box::new(CallIntMethodVSvc(vm.clone(), false)))?;
-        set_env(56, Box::new(CallLongMethodVSvc(vm.clone(), false)))?;
-        set_env(62, Box::new(CallVoidMethodVSvc(vm.clone(), false)))?;
+        set_env(34, Box::new(CallObjectMethodVSvc(vm.clone(), false, CallArgKind::Variadic)))?;
+        set_env(35, Box::new(CallObjectMethodVSvc(vm.clone(), false, CallArgKind::VaList)))?;
+        set_env(36, Box::new(CallObjectMethodVSvc(vm.clone(), false, CallArgKind::Array)))?;
+        set_env(37, Box::new(CallBooleanMethodVSvc(vm.clone(), false, CallArgKind::Variadic)))?;
+        set_env(38, Box::new(CallBooleanMethodVSvc(vm.clone(), false, CallArgKind::VaList)))?;
+        set_env(39, Box::new(CallBooleanMethodVSvc(vm.clone(), false, CallArgKind::Array)))?;
+        set_env(49, Box::new(CallIntMethodVSvc(vm.clone(), false, CallArgKind::Variadic)))?;
+        set_env(50, Box::new(CallIntMethodVSvc(vm.clone(), false, CallArgKind::VaList)))?;
+        set_env(51, Box::new(CallIntMethodVSvc(vm.clone(), false, CallArgKind::Array)))?;
+        set_env(55, Box::new(CallLongMethodVSvc(vm.clone(), false, CallArgKind::Variadic)))?;
+        set_env(56, Box::new(CallLongMethodVSvc(vm.clone(), false, CallArgKind::VaList)))?;
+        set_env(57, Box::new(CallLongMethodVSvc(vm.clone(), false, CallArgKind::Array)))?;
+        set_env(61, Box::new(CallVoidMethodVSvc(vm.clone(), false, CallArgKind::Variadic)))?;
+        set_env(62, Box::new(CallVoidMethodVSvc(vm.clone(), false, CallArgKind::VaList)))?;
+        set_env(63, Box::new(CallVoidMethodVSvc(vm.clone(), false, CallArgKind::Array)))?;
         set_env(94, Box::new(GetFieldIDSvc(state.clone())))?;
         set_env(95, Box::new(GetObjectFieldSvc(vm.clone(), false)))?;
+        set_env(96, Box::new(GetBooleanFieldSvc(vm.clone(), false)))?;
+        set_env(100, Box::new(GetIntFieldSvc(vm.clone(), false)))?;
+        set_env(101, Box::new(GetLongFieldSvc(vm.clone(), false)))?;
+        set_env(104, Box::new(SetObjectFieldSvc(vm.clone())))?;
+        set_env(109, Box::new(SetIntFieldSvc(vm.clone())))?;
         set_env(113, Box::new(GetMethodIDSvc(state.clone())))?;
-        set_env(115, Box::new(CallObjectMethodVSvc(vm.clone(), true)))?;
-        set_env(121, Box::new(CallBooleanMethodVSvc(vm.clone(), true)))?;
-        set_env(130, Box::new(CallIntMethodVSvc(vm.clone(), true)))?;
-        set_env(136, Box::new(CallLongMethodVSvc(vm.clone(), true)))?;
-        set_env(142, Box::new(CallVoidMethodVSvc(vm.clone(), true)))?;
+        set_env(114, Box::new(CallObjectMethodVSvc(vm.clone(), true, CallArgKind::Variadic)))?;
+        set_env(115, Box::new(CallObjectMethodVSvc(vm.clone(), true, CallArgKind::VaList)))?;
+        set_env(116, Box::new(CallObjectMethodVSvc(vm.clone(), true, CallArgKind::Array)))?;
+        set_env(120, Box::new(CallBooleanMethodVSvc(vm.clone(), true, CallArgKind::Variadic)))?;
+        set_env(121, Box::new(CallBooleanMethodVSvc(vm.clone(), true, CallArgKind::VaList)))?;
+        set_env(122, Box::new(CallBooleanMethodVSvc(vm.clone(), true, CallArgKind::Array)))?;
+        set_env(129, Box::new(CallIntMethodVSvc(vm.clone(), true, CallArgKind::Variadic)))?;
+        set_env(130, Box::new(CallIntMethodVSvc(vm.clone(), true, CallArgKind::VaList)))?;
+        set_env(131, Box::new(CallIntMethodVSvc(vm.clone(), true, CallArgKind::Array)))?;
+        set_env(135, Box::new(CallLongMethodVSvc(vm.clone(), true, CallArgKind::Variadic)))?;
+        set_env(136, Box::new(CallLongMethodVSvc(vm.clone(), true, CallArgKind::VaList)))?;
+        set_env(137, Box::new(CallLongMethodVSvc(vm.clone(), true, CallArgKind::Array)))?;
+        set_env(141, Box::new(CallVoidMethodVSvc(vm.clone(), true, CallArgKind::Variadic)))?;
+        set_env(142, Box::new(CallVoidMethodVSvc(vm.clone(), true, CallArgKind::VaList)))?;
+        set_env(143, Box::new(CallVoidMethodVSvc(vm.clone(), true, CallArgKind::Array)))?;
         set_env(144, Box::new(GetFieldIDSvc(state.clone())))?;
         set_env(145, Box::new(GetObjectFieldSvc(vm.clone(), true)))?;
+        set_env(146, Box::new(GetBooleanFieldSvc(vm.clone(), true)))?;
+        set_env(149, Box::new(GetIntFieldSvc(vm.clone(), true)))?;
+        set_env(150, Box::new(GetLongFieldSvc(vm.clone(), true)))?;
+        set_env(164, Box::new(GetStringLengthSvc(state.clone())))?;
+        set_env(165, Box::new(GetStringCharsSvc(state.clone())))?;
+        set_env(166, Box::new(JniZeroSvc("ReleaseStringChars")))?;
         set_env(167, Box::new(NewStringUtfSvc(state.clone())))?;
         set_env(168, Box::new(GetStringUtfLengthSvc(state.clone())))?;
         set_env(169, Box::new(GetStringUtfCharsSvc(state.clone())))?;
@@ -264,7 +320,7 @@ impl DalvikVM {
         set_env(208, Box::new(SetByteArrayRegionSvc(state.clone())))?;
         set_env(215, Box::new(RegisterNativesSvc(state.clone())))?;
         set_env(219, Box::new(GetJavaVmSvc(state.clone())))?;
-        set_env(228, Box::new(JniZeroSvc("ExceptionCheck")))?;
+        set_env(228, Box::new(ExceptionCheckSvc(state.clone())))?;
         set_env(232, Box::new(GetObjectRefTypeSvc(state.clone())))?;
 
         Ok(vm)
@@ -458,9 +514,86 @@ impl Svc for FindClassSvc {
             }
             name
         };
-        let _ = self.0.jni.borrow_mut().find_class(&self.0, &name);
-        let handle = self.0.state.borrow_mut().resolve_class(&name);
+        let resolved = self.0.jni.borrow_mut().find_class(&self.0, &name);
+        let final_name = resolved.as_deref().unwrap_or(&name);
+        let handle = self.0.state.borrow_mut().resolve_class(final_name);
         Ok(SvcResult::Return(handle as u64))
+    }
+}
+
+struct ToReflectedMethodSvc(Rc<RefCell<DalvikState>>);
+impl Svc for ToReflectedMethodSvc {
+    fn name(&self) -> &str { "ToReflectedMethod" }
+    fn handle(&mut self, backend: &mut dyn Backend, _: &mut MemoryManager) -> Result<SvcResult> {
+        let mut s = self.0.borrow_mut();
+        let mid = DalvikState::reg_jint(s.arg(backend, 2)?, s.arch);
+        let name = s
+            .methods
+            .get(&mid)
+            .map(|m| m.name.clone())
+            .unwrap_or_else(|| "unknown".to_string());
+        let h = s.add_local_object("java/lang/reflect/Method", DvmObjectData::String(name));
+        Ok(SvcResult::Return(h as u64))
+    }
+}
+
+struct ThrowSvc(Rc<RefCell<DalvikState>>);
+impl Svc for ThrowSvc {
+    fn name(&self) -> &str { "Throw" }
+    fn handle(&mut self, backend: &mut dyn Backend, _: &mut MemoryManager) -> Result<SvcResult> {
+        let mut s = self.0.borrow_mut();
+        let obj = DalvikState::reg_jint(s.arg(backend, 1)?, s.arch);
+        s.pending_exception = Some(obj);
+        Ok(SvcResult::Return(0))
+    }
+}
+
+struct ThrowNewSvc(Rc<RefCell<DalvikState>>);
+impl Svc for ThrowNewSvc {
+    fn name(&self) -> &str { "ThrowNew" }
+    fn handle(&mut self, backend: &mut dyn Backend, _: &mut MemoryManager) -> Result<SvcResult> {
+        let mut s = self.0.borrow_mut();
+        let cls_h = DalvikState::reg_jint(s.arg(backend, 1)?, s.arch);
+        let msg_addr = s.arg(backend, 2)?;
+        let msg = if msg_addr != 0 {
+            UnidbgPointer::new(msg_addr, s.ptr_size()).read_cstr(backend)?
+        } else {
+            String::new()
+        };
+        let cname = s
+            .get_class(cls_h)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| "java/lang/Throwable".to_string());
+        let h = s.add_local_object(cname, DvmObjectData::String(msg));
+        s.pending_exception = Some(h);
+        Ok(SvcResult::Return(0))
+    }
+}
+
+struct ExceptionOccurredSvc(Rc<RefCell<DalvikState>>);
+impl Svc for ExceptionOccurredSvc {
+    fn name(&self) -> &str { "ExceptionOccurred" }
+    fn handle(&mut self, _: &mut dyn Backend, _: &mut MemoryManager) -> Result<SvcResult> {
+        let exc = self.0.borrow().pending_exception.unwrap_or(0);
+        Ok(SvcResult::Return(exc as u64))
+    }
+}
+
+struct ExceptionClearSvc(Rc<RefCell<DalvikState>>);
+impl Svc for ExceptionClearSvc {
+    fn name(&self) -> &str { "ExceptionClear" }
+    fn handle(&mut self, _: &mut dyn Backend, _: &mut MemoryManager) -> Result<SvcResult> {
+        self.0.borrow_mut().pending_exception = None;
+        Ok(SvcResult::Void)
+    }
+}
+
+struct ExceptionCheckSvc(Rc<RefCell<DalvikState>>);
+impl Svc for ExceptionCheckSvc {
+    fn name(&self) -> &str { "ExceptionCheck" }
+    fn handle(&mut self, _: &mut dyn Backend, _: &mut MemoryManager) -> Result<SvcResult> {
+        let has = self.0.borrow().pending_exception.is_some();
+        Ok(SvcResult::Return(if has { 1 } else { 0 }))
     }
 }
 
@@ -537,7 +670,7 @@ impl Svc for GetFieldIDSvc {
     }
 }
 
-struct NewObjectVSvc(DalvikVM);
+struct NewObjectVSvc(DalvikVM, CallArgKind);
 impl Svc for NewObjectVSvc {
     fn name(&self) -> &str { "NewObjectV" }
     fn handle(&mut self, backend: &mut dyn Backend, _: &mut MemoryManager) -> Result<SvcResult> {
@@ -555,7 +688,7 @@ impl Svc for NewObjectVSvc {
             if s.verbose {
                 eprintln!("[JNI {}] {}.{}{}", self.name(), method.class_name, method.name, method.signature);
             }
-            let args = VaList::read(s.arch, backend, va_addr, &method.signature)?;
+            let args = self.1.read_args(s.arch, backend, va_addr, &method.signature)?;
             (cls, method, args)
         };
         if let Some(data) = self.0.jni.borrow_mut().new_object_v(&self.0, &cls, &method, &args) {
@@ -567,7 +700,7 @@ impl Svc for NewObjectVSvc {
     }
 }
 
-struct CallObjectMethodVSvc(DalvikVM, bool);
+struct CallObjectMethodVSvc(DalvikVM, bool, CallArgKind);
 impl Svc for CallObjectMethodVSvc {
     fn name(&self) -> &str { if self.1 { "CallStaticObjectMethodV" } else { "CallObjectMethodV" } }
     fn handle(&mut self, backend: &mut dyn Backend, _: &mut MemoryManager) -> Result<SvcResult> {
@@ -582,7 +715,7 @@ impl Svc for CallObjectMethodVSvc {
             if s.verbose {
                 eprintln!("[JNI {}] {}.{}{}", self.name(), method.class_name, method.name, method.signature);
             }
-            let args = VaList::read(s.arch, backend, va_addr, &method.signature)?;
+            let args = self.2.read_args(s.arch, backend, va_addr, &method.signature)?;
             (target_h, method, args, s.verbose)
         };
         let _ = verbose;
@@ -632,7 +765,7 @@ impl Svc for CallObjectMethodVSvc {
     }
 }
 
-struct CallIntMethodVSvc(DalvikVM, bool);
+struct CallIntMethodVSvc(DalvikVM, bool, CallArgKind);
 impl Svc for CallIntMethodVSvc {
     fn name(&self) -> &str { if self.1 { "CallStaticIntMethodV" } else { "CallIntMethodV" } }
     fn handle(&mut self, backend: &mut dyn Backend, _: &mut MemoryManager) -> Result<SvcResult> {
@@ -647,7 +780,7 @@ impl Svc for CallIntMethodVSvc {
             if s.verbose {
                 eprintln!("[JNI {}] {}.{}{}", self.name(), method.class_name, method.name, method.signature);
             }
-            let args = VaList::read(s.arch, backend, va_addr, &method.signature)?;
+            let args = self.2.read_args(s.arch, backend, va_addr, &method.signature)?;
             (target_h, method, args)
         };
         let val = if self.1 {
@@ -671,7 +804,7 @@ impl Svc for CallIntMethodVSvc {
     }
 }
 
-struct CallLongMethodVSvc(DalvikVM, bool);
+struct CallLongMethodVSvc(DalvikVM, bool, CallArgKind);
 impl Svc for CallLongMethodVSvc {
     fn name(&self) -> &str { if self.1 { "CallStaticLongMethodV" } else { "CallLongMethodV" } }
     fn handle(&mut self, backend: &mut dyn Backend, _: &mut MemoryManager) -> Result<SvcResult> {
@@ -686,7 +819,7 @@ impl Svc for CallLongMethodVSvc {
             if s.verbose {
                 eprintln!("[JNI {}] {}.{}{}", self.name(), method.class_name, method.name, method.signature);
             }
-            let args = VaList::read(s.arch, backend, va_addr, &method.signature)?;
+            let args = self.2.read_args(s.arch, backend, va_addr, &method.signature)?;
             (target_h, method, args)
         };
         let val = if self.1 {
@@ -710,7 +843,7 @@ impl Svc for CallLongMethodVSvc {
     }
 }
 
-struct CallBooleanMethodVSvc(DalvikVM, bool);
+struct CallBooleanMethodVSvc(DalvikVM, bool, CallArgKind);
 impl Svc for CallBooleanMethodVSvc {
     fn name(&self) -> &str { if self.1 { "CallStaticBooleanMethodV" } else { "CallBooleanMethodV" } }
     fn handle(&mut self, backend: &mut dyn Backend, _: &mut MemoryManager) -> Result<SvcResult> {
@@ -725,7 +858,7 @@ impl Svc for CallBooleanMethodVSvc {
             if s.verbose {
                 eprintln!("[JNI {}] {}.{}{}", self.name(), method.class_name, method.name, method.signature);
             }
-            let args = VaList::read(s.arch, backend, va_addr, &method.signature)?;
+            let args = self.2.read_args(s.arch, backend, va_addr, &method.signature)?;
             (target_h, method, args)
         };
         let b = if self.1 {
@@ -749,7 +882,7 @@ impl Svc for CallBooleanMethodVSvc {
     }
 }
 
-struct CallVoidMethodVSvc(DalvikVM, bool);
+struct CallVoidMethodVSvc(DalvikVM, bool, CallArgKind);
 impl Svc for CallVoidMethodVSvc {
     fn name(&self) -> &str { if self.1 { "CallStaticVoidMethodV" } else { "CallVoidMethodV" } }
     fn handle(&mut self, backend: &mut dyn Backend, _: &mut MemoryManager) -> Result<SvcResult> {
@@ -764,7 +897,7 @@ impl Svc for CallVoidMethodVSvc {
             if s.verbose {
                 eprintln!("[JNI {}] {}.{}{}", self.name(), method.class_name, method.name, method.signature);
             }
-            let args = VaList::read(s.arch, backend, va_addr, &method.signature)?;
+            let args = self.2.read_args(s.arch, backend, va_addr, &method.signature)?;
             (target_h, method, args)
         };
         if self.1 {
@@ -819,6 +952,170 @@ impl Svc for GetObjectFieldSvc {
         } else {
             Ok(SvcResult::Return(0))
         }
+    }
+}
+
+struct GetIntFieldSvc(DalvikVM, bool);
+impl Svc for GetIntFieldSvc {
+    fn name(&self) -> &str { if self.1 { "GetStaticIntField" } else { "GetIntField" } }
+    fn handle(&mut self, backend: &mut dyn Backend, _: &mut MemoryManager) -> Result<SvcResult> {
+        let (target_h, field) = {
+            let s = self.0.state.borrow();
+            let target_h = DalvikState::reg_jint(s.arg(backend, 1)?, s.arch);
+            let fid = DalvikState::reg_jint(s.arg(backend, 2)?, s.arch);
+            let Some(field) = s.fields.get(&fid).cloned() else {
+                return Ok(SvcResult::Return(0));
+            };
+            (target_h, field)
+        };
+        let val = if self.1 {
+            let Some(cls) = self.0.state.borrow().get_class(target_h).cloned() else {
+                return Ok(SvcResult::Return(0));
+            };
+            self.0.jni.borrow_mut().get_static_int_field(&self.0, &cls, &field)
+        } else {
+            let Some(obj) = self.0.state.borrow().get_object(target_h).cloned() else {
+                return Ok(SvcResult::Return(0));
+            };
+            self.0.jni.borrow_mut().get_int_field(&self.0, &obj, &field)
+        };
+        Ok(SvcResult::Return(val as i64 as u64))
+    }
+}
+
+struct GetLongFieldSvc(DalvikVM, bool);
+impl Svc for GetLongFieldSvc {
+    fn name(&self) -> &str { if self.1 { "GetStaticLongField" } else { "GetLongField" } }
+    fn handle(&mut self, backend: &mut dyn Backend, _: &mut MemoryManager) -> Result<SvcResult> {
+        let (target_h, field) = {
+            let s = self.0.state.borrow();
+            let target_h = DalvikState::reg_jint(s.arg(backend, 1)?, s.arch);
+            let fid = DalvikState::reg_jint(s.arg(backend, 2)?, s.arch);
+            let Some(field) = s.fields.get(&fid).cloned() else {
+                return Ok(SvcResult::Return(0));
+            };
+            (target_h, field)
+        };
+        let val = if self.1 {
+            let Some(cls) = self.0.state.borrow().get_class(target_h).cloned() else {
+                return Ok(SvcResult::Return(0));
+            };
+            self.0.jni.borrow_mut().get_static_long_field(&self.0, &cls, &field)
+        } else {
+            let Some(obj) = self.0.state.borrow().get_object(target_h).cloned() else {
+                return Ok(SvcResult::Return(0));
+            };
+            self.0.jni.borrow_mut().get_long_field(&self.0, &obj, &field)
+        };
+        Ok(SvcResult::Return(val as u64))
+    }
+}
+
+struct GetBooleanFieldSvc(DalvikVM, bool);
+impl Svc for GetBooleanFieldSvc {
+    fn name(&self) -> &str { if self.1 { "GetStaticBooleanField" } else { "GetBooleanField" } }
+    fn handle(&mut self, backend: &mut dyn Backend, _: &mut MemoryManager) -> Result<SvcResult> {
+        let (target_h, field) = {
+            let s = self.0.state.borrow();
+            let target_h = DalvikState::reg_jint(s.arg(backend, 1)?, s.arch);
+            let fid = DalvikState::reg_jint(s.arg(backend, 2)?, s.arch);
+            let Some(field) = s.fields.get(&fid).cloned() else {
+                return Ok(SvcResult::Return(0));
+            };
+            (target_h, field)
+        };
+        let b = if self.1 {
+            let Some(cls) = self.0.state.borrow().get_class(target_h).cloned() else {
+                return Ok(SvcResult::Return(0));
+            };
+            self.0.jni.borrow_mut().get_static_boolean_field(&self.0, &cls, &field)
+        } else {
+            let Some(obj) = self.0.state.borrow().get_object(target_h).cloned() else {
+                return Ok(SvcResult::Return(0));
+            };
+            self.0.jni.borrow_mut().get_boolean_field(&self.0, &obj, &field)
+        };
+        Ok(SvcResult::Return(if b { 1 } else { 0 }))
+    }
+}
+
+struct SetObjectFieldSvc(DalvikVM);
+impl Svc for SetObjectFieldSvc {
+    fn name(&self) -> &str { "SetObjectField" }
+    fn handle(&mut self, backend: &mut dyn Backend, _: &mut MemoryManager) -> Result<SvcResult> {
+        let (obj, field, val) = {
+            let s = self.0.state.borrow();
+            let obj_h = DalvikState::reg_jint(s.arg(backend, 1)?, s.arch);
+            let fid = DalvikState::reg_jint(s.arg(backend, 2)?, s.arch);
+            let val_h = DalvikState::reg_jint(s.arg(backend, 3)?, s.arch);
+            let Some(obj) = s.get_object(obj_h).cloned() else {
+                return Ok(SvcResult::Void);
+            };
+            let Some(field) = s.fields.get(&fid).cloned() else {
+                return Ok(SvcResult::Void);
+            };
+            let val = s.get_object(val_h).cloned();
+            (obj, field, val)
+        };
+        self.0.jni.borrow_mut().set_object_field(&self.0, &obj, &field, val.as_ref());
+        Ok(SvcResult::Void)
+    }
+}
+
+struct SetIntFieldSvc(DalvikVM);
+impl Svc for SetIntFieldSvc {
+    fn name(&self) -> &str { "SetIntField" }
+    fn handle(&mut self, backend: &mut dyn Backend, _: &mut MemoryManager) -> Result<SvcResult> {
+        let (obj, field, val) = {
+            let s = self.0.state.borrow();
+            let obj_h = DalvikState::reg_jint(s.arg(backend, 1)?, s.arch);
+            let fid = DalvikState::reg_jint(s.arg(backend, 2)?, s.arch);
+            let val = DalvikState::reg_jint(s.arg(backend, 3)?, s.arch) as i32;
+            let Some(obj) = s.get_object(obj_h).cloned() else {
+                return Ok(SvcResult::Void);
+            };
+            let Some(field) = s.fields.get(&fid).cloned() else {
+                return Ok(SvcResult::Void);
+            };
+            (obj, field, val)
+        };
+        self.0.jni.borrow_mut().set_int_field(&self.0, &obj, &field, val);
+        Ok(SvcResult::Void)
+    }
+}
+
+struct GetStringLengthSvc(Rc<RefCell<DalvikState>>);
+impl Svc for GetStringLengthSvc {
+    fn name(&self) -> &str { "GetStringLength" }
+    fn handle(&mut self, backend: &mut dyn Backend, _: &mut MemoryManager) -> Result<SvcResult> {
+        let s = self.0.borrow();
+        let h = DalvikState::reg_jint(s.arg(backend, 1)?, s.arch);
+        let len = s
+            .get_object(h)
+            .and_then(|o| o.as_str())
+            .map(|st| st.encode_utf16().count() as u64)
+            .unwrap_or(0);
+        Ok(SvcResult::Return(len))
+    }
+}
+
+struct GetStringCharsSvc(Rc<RefCell<DalvikState>>);
+impl Svc for GetStringCharsSvc {
+    fn name(&self) -> &str { "GetStringChars" }
+    fn handle(&mut self, backend: &mut dyn Backend, memory: &mut MemoryManager) -> Result<SvcResult> {
+        let s = self.0.borrow();
+        let h = DalvikState::reg_jint(s.arg(backend, 1)?, s.arch);
+        let Some(text) = s.get_object(h).and_then(|o| o.as_str()).map(|x| x.to_string()) else {
+            return Ok(SvcResult::Return(0));
+        };
+        let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let block = memory.malloc(backend, utf16.len() * 2, true)?;
+        let mut raw = Vec::with_capacity(utf16.len() * 2);
+        for u in utf16 {
+            raw.extend_from_slice(&u.to_le_bytes());
+        }
+        backend.mem_write(block.addr, &raw)?;
+        Ok(SvcResult::Return(block.addr))
     }
 }
 
@@ -966,7 +1263,8 @@ impl Svc for SetObjectArrayElementSvc {
         let arr_h = DalvikState::reg_jint(s.arg(backend, 1)?, s.arch);
         let idx = DalvikState::reg_jint(s.arg(backend, 2)?, s.arch) as usize;
         let val_h = DalvikState::reg_jint(s.arg(backend, 3)?, s.arch);
-        if let Some(obj) = s.objects.get_mut(&arr_h) {
+        let ds = &mut *s;
+        if let Some(obj) = ds.objects.get_mut(&arr_h).or_else(|| ds.global_refs.get_mut(&arr_h)) {
             if let DvmObjectData::ObjectArray(ref mut vec) = obj.data {
                 if idx < vec.len() {
                     vec[idx] = val_h;
@@ -1058,7 +1356,8 @@ impl Svc for SetByteArrayRegionSvc {
         let buf_addr = s.arg(backend, 4)?;
         let mut tmp = vec![0u8; len];
         backend.mem_read(buf_addr, &mut tmp)?;
-        if let Some(obj) = s.objects.get_mut(&h) {
+        let ds = &mut *s;
+        if let Some(obj) = ds.objects.get_mut(&h).or_else(|| ds.global_refs.get_mut(&h)) {
             if let DvmObjectData::ByteArray(ref mut bytes) = obj.data {
                 if start + len <= bytes.len() {
                     bytes[start..start + len].copy_from_slice(&tmp);

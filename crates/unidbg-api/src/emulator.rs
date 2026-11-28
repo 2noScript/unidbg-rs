@@ -100,6 +100,15 @@ impl EmulatorCore {
             .register_svc(self.backend.as_mut(), &mut self.memory, svc)
     }
 
+    pub fn alloc_svc_code(&mut self, size: usize) -> Result<u64> {
+        self.svc_memory
+            .alloc_code(self.backend.as_mut(), &mut self.memory, size)
+    }
+
+    pub fn register_svc_at(&mut self, pc_after_svc: u64, svc: Box<dyn Svc>) -> u32 {
+        self.svc_memory.register_svc_custom(pc_after_svc, svc)
+    }
+
     pub fn parts_mut(&mut self) -> (&mut dyn Backend, &mut MemoryManager) {
         (self.backend.as_mut(), &mut self.memory)
     }
@@ -163,6 +172,18 @@ impl EmulatorCore {
         }
     }
 
+    fn is_thumb_active(&self) -> bool {
+        if self.arch != Arch::Arm32 {
+            return false;
+        }
+        if let Ok(cpsr) = self.backend.reg_read(ArmReg::CPSR as u32) {
+            if cpsr != 0 {
+                return (cpsr & (1 << 5)) != 0;
+            }
+        }
+        self.mode == ArmMode::Thumb
+    }
+
     fn read_svc_imm(&self, pc_after_svc: u64) -> Result<u32> {
         match self.arch {
             Arch::Arm64 => {
@@ -173,7 +194,7 @@ impl EmulatorCore {
             }
             Arch::Arm32 => {
                 let mut buf = [0u8; 4];
-                if self.mode == ArmMode::Thumb {
+                if self.is_thumb_active() {
                     self.backend.mem_read(pc_after_svc - 2, &mut buf[..2])?;
                     let insn = u16::from_le_bytes([buf[0], buf[1]]);
                     Ok((insn & 0xff) as u32)
@@ -241,7 +262,7 @@ impl Emulator for EmulatorCore {
                     let imm = self.read_svc_imm(cur_pc)?;
                     if let Some(res) =
                         self.svc_memory
-                            .dispatch(imm, self.backend.as_mut(), &mut self.memory)?
+                            .dispatch_at(imm, cur_pc, self.backend.as_mut(), &mut self.memory)?
                     {
                         if let SvcResult::Stop(code) = res {
                             return Err(UnidbgError::StopEmulator(code));
@@ -251,7 +272,7 @@ impl Emulator for EmulatorCore {
                     } else {
                         return Err(UnidbgError::UnhandledSyscall(imm as u64));
                     }
-                    pc = if self.arch == Arch::Arm32 && self.mode == ArmMode::Thumb {
+                    pc = if self.is_thumb_active() {
                         cur_pc | 1
                     } else {
                         cur_pc

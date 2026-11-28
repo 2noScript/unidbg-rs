@@ -11,6 +11,12 @@ pub trait FileIO {
     fn close(&mut self) -> Result<()> {
         Ok(())
     }
+    fn is_dir(&self) -> bool {
+        false
+    }
+    fn read_dir_entries(&self) -> Vec<(String, bool)> {
+        Vec::new()
+    }
     fn as_any_mut(&mut self) -> &mut dyn Any;
 }
 

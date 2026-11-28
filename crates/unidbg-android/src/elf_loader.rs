@@ -50,6 +50,15 @@ impl LibraryFile for ElfLibraryFile {
     }
 
     fn resolve_library(&self, so_name: &str) -> Option<Box<dyn LibraryFile>> {
+        if let Some(parent) = self.path.parent() {
+            let sibling = parent.join(so_name);
+            if sibling.is_file() {
+                return Some(Box::new(ElfLibraryFile::new(
+                    sibling,
+                    self.search_dirs.clone(),
+                )));
+            }
+        }
         for dir in &self.search_dirs {
             let candidate = dir.join(so_name);
             if candidate.is_file() {
@@ -63,12 +72,22 @@ impl LibraryFile for ElfLibraryFile {
     }
 }
 
+#[derive(Debug, Clone)]
+struct UnresolvedReloc {
+    module_name: String,
+    target: u64,
+    sym_name: String,
+    addend: i64,
+    r_type: u32,
+}
+
 /// Loads Android ELF32 and ELF64 binaries & shared objects (`AndroidElfLoader`).
 pub struct AndroidElfLoader {
     arch: Arch,
     modules: Vec<LinuxModule>,
-    global_symbols: HashMap<String, u64>,
+    global_symbols: HashMap<String, (u64, bool)>,
     hooked_symbols: HashMap<String, u64>,
+    unresolved_relocs: Vec<UnresolvedReloc>,
 }
 
 impl AndroidElfLoader {
@@ -78,6 +97,7 @@ impl AndroidElfLoader {
             modules: Vec::new(),
             global_symbols: HashMap::new(),
             hooked_symbols: HashMap::new(),
+            unresolved_relocs: Vec::new(),
         }
     }
 
@@ -90,14 +110,82 @@ impl AndroidElfLoader {
     }
 
     pub fn find_module(&self, name: &str) -> Option<&LinuxModule> {
-        self.modules.iter().find(|m| m.name == name)
+        let base = Path::new(name)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(name);
+        self.modules.iter().find(|m| m.name == name || m.name == base)
+    }
+
+    pub fn find_module_by_address(&self, addr: u64) -> Option<&LinuxModule> {
+        self.modules
+            .iter()
+            .find(|m| addr >= m.base && addr < m.base + m.size as u64)
     }
 
     pub fn find_symbol(&self, name: &str) -> Option<u64> {
         self.hooked_symbols
             .get(name)
             .copied()
-            .or_else(|| self.global_symbols.get(name).copied())
+            .or_else(|| self.global_symbols.get(name).map(|&(addr, _)| addr))
+    }
+
+    pub fn find_symbol_in_module(&self, handle: u64, name: &str) -> Option<u64> {
+        if let Some(&hook) = self.hooked_symbols.get(name) {
+            return Some(hook);
+        }
+        self.modules
+            .iter()
+            .find(|m| m.base == handle)
+            .and_then(|m| m.symbols.get(name).copied())
+    }
+
+    fn find_external_symbol(&self, name: &str, needed: &[String]) -> Option<u64> {
+        if let Some(&hook) = self.hooked_symbols.get(name) {
+            return Some(hook);
+        }
+        for dep in needed {
+            if let Some(m) = self.find_module(dep) {
+                if let Some(&addr) = m.symbols.get(name) {
+                    return Some(addr);
+                }
+            }
+        }
+        self.global_symbols.get(name).map(|&(addr, _)| addr)
+    }
+
+    pub fn has_unresolved_symbols(&self, module_name: &str) -> bool {
+        self.unresolved_relocs
+            .iter()
+            .any(|r| r.module_name == module_name)
+    }
+
+    pub fn resolve_pending_relocs(&mut self, backend: &mut dyn Backend) -> Result<()> {
+        let mut remaining = Vec::new();
+        let pending = std::mem::take(&mut self.unresolved_relocs);
+        for rel in pending {
+            if let Some(sym_addr) = self.find_symbol(&rel.sym_name) {
+                match (self.arch, rel.r_type) {
+                    (Arch::Arm64, R_AARCH64_GLOB_DAT)
+                    | (Arch::Arm64, R_AARCH64_JUMP_SLOT)
+                    | (Arch::Arm64, R_AARCH64_ABS64) => {
+                        let val = (sym_addr as i64 + rel.addend) as u64;
+                        self.write_ptr(backend, rel.target, val)?;
+                    }
+                    (Arch::Arm32, R_ARM_GLOB_DAT)
+                    | (Arch::Arm32, R_ARM_JUMP_SLOT)
+                    | (Arch::Arm32, R_ARM_ABS32) => {
+                        let val = (sym_addr as i64 + rel.addend) as u64;
+                        self.write_ptr(backend, rel.target, val)?;
+                    }
+                    _ => {}
+                }
+            } else {
+                remaining.push(rel);
+            }
+        }
+        self.unresolved_relocs = remaining;
+        Ok(())
     }
 
     /// Load an ELF file (and optionally its `DT_NEEDED` dependencies) into guest memory.
@@ -142,18 +230,33 @@ impl AndroidElfLoader {
         let aligned_max = align_up(max_vaddr, PAGE_SIZE as u64);
         let total_size = (aligned_max - aligned_min) as usize;
 
+        // Resolve DT_NEEDED dependencies before mapping this module so dependency addresses don't collide
+        let needed: Vec<String> = elf.libraries.iter().map(|s| (*s).to_string()).collect();
+        if load_needed {
+            for lib_name in &needed {
+                if self.find_module(lib_name).is_none() {
+                    if let Some(dep) = file.resolve_library(lib_name) {
+                        let _ = self.load(dep.as_ref(), backend, memory, true)?;
+                    } else {
+                        tracing::debug!(lib = %lib_name, "DT_NEEDED library not found, skipping");
+                    }
+                }
+            }
+        }
+
         // Use fixed base for ET_EXEC (non-PIE) or auto-allocate via MemoryManager for ET_DYN
         let is_pie_or_so = elf.header.e_type == goblin::elf::header::ET_DYN;
         let load_bias = if is_pie_or_so {
-            let base = memory.mmap(backend, 0, total_size, MemoryPerm::ALL)?;
+            let base = memory.mmap(backend, 0, total_size, MemoryPerm::READ | MemoryPerm::WRITE)?;
             base - aligned_min
         } else {
-            memory.mmap(backend, aligned_min, total_size, MemoryPerm::ALL)?;
+            memory.mmap(backend, aligned_min, total_size, MemoryPerm::READ | MemoryPerm::WRITE)?;
             0
         };
         let module_base = aligned_min + load_bias;
+        memory.set_region_label(module_base, total_size, file.name());
 
-        // Copy PT_LOAD segments & apply page protections
+        // Copy PT_LOAD segments while pages are RW
         for ph in &elf.program_headers {
             if ph.p_type != PT_LOAD {
                 continue;
@@ -168,7 +271,52 @@ impl AndroidElfLoader {
             }
         }
 
-        // Apply per-segment permissions after writing
+        // Collect exported symbols (strong STB_GLOBAL=1 overrides weak STB_WEAK=2)
+        const STB_LOCAL: u8 = 0;
+        const STB_WEAK: u8 = 2;
+        let mut symbols = HashMap::new();
+        for sym in &elf.dynsyms {
+            if sym.st_shndx != 0 && sym.st_value != 0 {
+                if let Some(name) = elf.dynstrtab.get_at(sym.st_name) {
+                    if !name.is_empty() {
+                        let addr = sym.st_value + load_bias;
+                        symbols.insert(name.to_string(), addr);
+                        if sym.st_bind() != STB_LOCAL {
+                            let is_weak = sym.st_bind() == STB_WEAK;
+                            match self.global_symbols.get_mut(name) {
+                                Some(existing) => {
+                                    if existing.1 && !is_weak {
+                                        *existing = (addr, false);
+                                    }
+                                }
+                                None => {
+                                    self.global_symbols.insert(name.to_string(), (addr, is_weak));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for sym in &elf.syms {
+            if sym.st_shndx != 0 && sym.st_value != 0 {
+                if let Some(name) = elf.strtab.get_at(sym.st_name) {
+                    if !name.is_empty() {
+                        symbols.entry(name.to_string()).or_insert(sym.st_value + load_bias);
+                    }
+                }
+            }
+        }
+
+        // Process relocations (dynrelas, dynrels, pltrelocs) before setting final segment protections
+        let (plt_got, irelative_relocs) = self.apply_relocs(&elf, load_bias, &needed, file.name(), backend)?;
+
+        // Process DT_RELR if present
+        self.apply_dt_relr(&elf, load_bias, backend)?;
+
+        // Compute per-page union of PT_LOAD permissions so inter-segment gaps are NONE (not RWX)
+        let num_pages = total_size / PAGE_SIZE;
+        let mut page_perms = vec![MemoryPerm::NONE; num_pages];
         for ph in &elf.program_headers {
             if ph.p_type != PT_LOAD {
                 continue;
@@ -185,51 +333,24 @@ impl AndroidElfLoader {
             if ph.p_flags & PF_X != 0 {
                 perm |= MemoryPerm::EXEC;
             }
-            memory.mprotect(backend, seg_start, (seg_end - seg_start) as usize, perm)?;
-        }
-
-        // Resolve DT_NEEDED dependencies first if requested
-        let needed: Vec<String> = elf.libraries.iter().map(|s| (*s).to_string()).collect();
-        if load_needed {
-            for lib_name in &needed {
-                if self.find_module(lib_name).is_none() {
-                    if let Some(dep) = file.resolve_library(lib_name) {
-                        let _ = self.load(dep.as_ref(), backend, memory, true)?;
-                    } else {
-                        tracing::debug!(lib = %lib_name, "DT_NEEDED library not found, skipping");
-                    }
-                }
+            let first_pg = ((seg_start - module_base) as usize) / PAGE_SIZE;
+            let last_pg = (((seg_end - module_base) as usize) / PAGE_SIZE).min(num_pages);
+            for p in &mut page_perms[first_pg..last_pg] {
+                *p |= perm;
             }
         }
-
-        // Collect exported symbols
-        let mut symbols = HashMap::new();
-        for sym in &elf.dynsyms {
-            if sym.st_shndx != 0 && sym.st_value != 0 {
-                if let Some(name) = elf.dynstrtab.get_at(sym.st_name) {
-                    if !name.is_empty() {
-                        let addr = sym.st_value + load_bias;
-                        symbols.insert(name.to_string(), addr);
-                        self.global_symbols.entry(name.to_string()).or_insert(addr);
-                    }
-                }
+        let mut idx = 0;
+        while idx < num_pages {
+            let perm = page_perms[idx];
+            let mut end_idx = idx + 1;
+            while end_idx < num_pages && page_perms[end_idx] == perm {
+                end_idx += 1;
             }
+            let run_addr = module_base + (idx * PAGE_SIZE) as u64;
+            let run_size = (end_idx - idx) * PAGE_SIZE;
+            memory.mprotect(backend, run_addr, run_size, perm)?;
+            idx = end_idx;
         }
-        for sym in &elf.syms {
-            if sym.st_shndx != 0 && sym.st_value != 0 {
-                if let Some(name) = elf.strtab.get_at(sym.st_name) {
-                    if !name.is_empty() {
-                        symbols.entry(name.to_string()).or_insert(sym.st_value + load_bias);
-                    }
-                }
-            }
-        }
-
-        // Process relocations (dynrelas, dynrels, pltrelocs)
-        let plt_got = self.apply_relocs(&elf, load_bias, backend)?;
-
-        // Process DT_RELR if present
-        self.apply_dt_relr(&elf, load_bias, backend)?;
 
         // Collect init functions (.preinit_array, .init, .init_array)
         let init_functions = self.collect_init_functions(&elf, load_bias, backend)?;
@@ -247,6 +368,7 @@ impl AndroidElfLoader {
             0
         };
 
+        let sys_dir = if self.arch == Arch::Arm64 { "/system/lib64" } else { "/system/lib" };
         let module = LinuxModule {
             name: file.name().to_string(),
             base: module_base,
@@ -257,10 +379,13 @@ impl AndroidElfLoader {
             phentsize: elf.header.e_phentsize,
             needed,
             init_functions,
+            irelative_relocs,
             symbols,
             plt_got,
+            path: Some(format!("{sys_dir}/{}", file.name())),
         };
         self.modules.push(module.clone());
+        self.resolve_pending_relocs(backend)?;
         Ok(module)
     }
 
@@ -284,8 +409,16 @@ impl AndroidElfLoader {
         }
     }
 
-    fn apply_relocs(&self, elf: &Elf<'_>, load_bias: u64, backend: &mut dyn Backend) -> Result<HashMap<String, u64>> {
+    fn apply_relocs(
+        &mut self,
+        elf: &Elf<'_>,
+        load_bias: u64,
+        needed: &[String],
+        module_name: &str,
+        backend: &mut dyn Backend,
+    ) -> Result<(HashMap<String, u64>, Vec<(u64, u64)>)> {
         let mut plt_got = HashMap::new();
+        let mut irelative_relocs = Vec::new();
         let all_relocs = elf
             .dynrelas
             .iter()
@@ -294,36 +427,35 @@ impl AndroidElfLoader {
 
         for reloc in all_relocs {
             let target = reloc.r_offset + load_bias;
-            let sym_name = if reloc.r_sym != 0 {
-                elf.dynsyms
-                    .get(reloc.r_sym)
-                    .and_then(|sym| elf.dynstrtab.get_at(sym.st_name))
+            let sym_opt = if reloc.r_sym != 0 {
+                elf.dynsyms.get(reloc.r_sym)
             } else {
                 None
             };
+            let sym_name = sym_opt.and_then(|sym| elf.dynstrtab.get_at(sym.st_name));
             if let Some(name) = sym_name {
                 if reloc.r_type == R_AARCH64_JUMP_SLOT || reloc.r_type == R_ARM_JUMP_SLOT {
                     plt_got.insert(name.to_string(), target);
                 }
             }
-            let sym_addr = if reloc.r_sym != 0 {
-                elf.dynsyms
-                    .get(reloc.r_sym)
-                    .and_then(|sym| {
-                        elf.dynstrtab
-                            .get_at(sym.st_name)
-                            .and_then(|name| self.find_symbol(name))
-                            .or_else(|| {
-                                if sym.st_value != 0 {
-                                    Some(sym.st_value + load_bias)
-                                } else {
-                                    None
-                                }
-                            })
-                    })
-                    .unwrap_or(0)
-            } else {
-                0
+
+            // Precedence matches AndroidElfLoader.java:
+            // 1. Registered virtual/SVC hooks
+            // 2. Symbol defined in THIS module (!is_undef -> st_shndx != 0)
+            // 3. External symbol (UND -> needed deps, then global_symbols)
+            let sym_addr = match sym_opt {
+                Some(sym) => {
+                    if let Some(hook) = sym_name.and_then(|n| self.hooked_symbols.get(n).copied()) {
+                        hook
+                    } else if sym.st_shndx != 0 && sym.st_value != 0 {
+                        sym.st_value + load_bias
+                    } else {
+                        sym_name
+                            .and_then(|n| self.find_external_symbol(n, needed))
+                            .unwrap_or(0)
+                    }
+                }
+                None => 0,
             };
 
             let addend = reloc.r_addend.unwrap_or(0);
@@ -338,11 +470,20 @@ impl AndroidElfLoader {
                     if sym_addr != 0 {
                         let val = (sym_addr as i64 + addend) as u64;
                         self.write_ptr(backend, target, val)?;
+                    } else if let Some(name) = sym_name {
+                        self.unresolved_relocs.push(UnresolvedReloc {
+                            module_name: module_name.to_string(),
+                            target,
+                            sym_name: name.to_string(),
+                            addend,
+                            r_type: reloc.r_type,
+                        });
                     }
                 }
                 (Arch::Arm64, R_AARCH64_IRELATIVE) => {
                     let resolver = (load_bias as i64 + addend) as u64;
                     self.write_ptr(backend, target, resolver)?;
+                    irelative_relocs.push((target, resolver));
                 }
                 (Arch::Arm32, R_ARM_RELATIVE) => {
                     let orig = self.read_ptr(backend, target)? as i64;
@@ -351,23 +492,33 @@ impl AndroidElfLoader {
                 (Arch::Arm32, R_ARM_GLOB_DAT)
                 | (Arch::Arm32, R_ARM_JUMP_SLOT)
                 | (Arch::Arm32, R_ARM_ABS32) => {
+                    let orig = if reloc.r_type == R_ARM_ABS32 {
+                        self.read_ptr(backend, target)? as i64
+                    } else {
+                        0
+                    };
                     if sym_addr != 0 {
-                        let orig = if reloc.r_type == R_ARM_ABS32 {
-                            self.read_ptr(backend, target)? as i64
-                        } else {
-                            0
-                        };
                         self.write_ptr(backend, target, (sym_addr as i64 + orig) as u64)?;
+                    } else if let Some(name) = sym_name {
+                        self.unresolved_relocs.push(UnresolvedReloc {
+                            module_name: module_name.to_string(),
+                            target,
+                            sym_name: name.to_string(),
+                            addend: orig,
+                            r_type: reloc.r_type,
+                        });
                     }
                 }
                 (Arch::Arm32, R_ARM_IRELATIVE) => {
                     let orig = self.read_ptr(backend, target)? as i64;
-                    self.write_ptr(backend, target, (load_bias as i64 + orig) as u64)?;
+                    let resolver = (load_bias as i64 + orig) as u64;
+                    self.write_ptr(backend, target, resolver)?;
+                    irelative_relocs.push((target, resolver));
                 }
                 _ => {}
             }
         }
-        Ok(plt_got)
+        Ok((plt_got, irelative_relocs))
     }
 
     fn apply_dt_relr(&self, elf: &Elf<'_>, load_bias: u64, backend: &mut dyn Backend) -> Result<()> {

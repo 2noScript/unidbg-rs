@@ -234,6 +234,51 @@ impl FileIO for PipeFileIO {
     }
 }
 
+/// Host directory backed [`FileIO`] supporting `getdents64` and `fstat`.
+pub struct DirectoryFileIO {
+    entries: Vec<(String, bool)>,
+}
+
+impl DirectoryFileIO {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let mut entries = vec![(".".to_string(), true), ("..".to_string(), true)];
+        if let Ok(rd) = std::fs::read_dir(path) {
+            for ent in rd.flatten() {
+                let name = ent.file_name().to_string_lossy().into_owned();
+                let is_dir = ent.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
+                entries.push((name, is_dir));
+            }
+        }
+        Ok(Self { entries })
+    }
+}
+
+impl FileIO for DirectoryFileIO {
+    fn read(&mut self, _buf: &mut [u8]) -> Result<usize> {
+        Ok(0)
+    }
+
+    fn write(&mut self, _data: &[u8]) -> Result<usize> {
+        Ok(0)
+    }
+
+    fn lseek(&mut self, _offset: i64, _whence: i32) -> Result<i64> {
+        Ok(0)
+    }
+
+    fn is_dir(&self) -> bool {
+        true
+    }
+
+    fn read_dir_entries(&self) -> Vec<(String, bool)> {
+        self.entries.clone()
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
 /// Android Linux Virtual File System (`LinuxFileSystem`).
 pub struct LinuxFileSystem {
     root_dir: Option<PathBuf>,
@@ -242,7 +287,7 @@ pub struct LinuxFileSystem {
     resolvers: Vec<Box<dyn IOResolver>>,
     pub stdout: StdBuffer,
     pub stderr: StdBuffer,
-    maps_snapshot: Vec<MemoryMap>,
+    maps_snapshot: Vec<(MemoryMap, Option<String>)>,
     proc_name: String,
 }
 
@@ -271,6 +316,10 @@ impl LinuxFileSystem {
     }
 
     pub fn update_maps(&mut self, maps: Vec<MemoryMap>) {
+        self.maps_snapshot = maps.into_iter().map(|m| (m, None)).collect();
+    }
+
+    pub fn update_labeled_maps(&mut self, maps: Vec<(MemoryMap, Option<String>)>) {
         self.maps_snapshot = maps;
     }
 
@@ -288,17 +337,25 @@ impl LinuxFileSystem {
         (rfd, wfd)
     }
 
-    fn format_maps(&self) -> Vec<u8> {
+    pub fn format_maps(&self) -> Vec<u8> {
         let mut out = String::new();
-        for m in &self.maps_snapshot {
+        for (m, label) in &self.maps_snapshot {
             let r = if m.perm.bits() & 1 != 0 { 'r' } else { '-' };
             let w = if m.perm.bits() & 2 != 0 { 'w' } else { '-' };
             let x = if m.perm.bits() & 4 != 0 { 'x' } else { '-' };
-            out.push_str(&format!(
-                "{:08x}-{:08x} {r}{w}{x}p 00000000 00:00 0\n",
-                m.base,
-                m.base + m.size as u64
-            ));
+            if let Some(lbl) = label {
+                out.push_str(&format!(
+                    "{:08x}-{:08x} {r}{w}{x}p 00000000 00:00 0  {lbl}\n",
+                    m.base,
+                    m.base + m.size as u64
+                ));
+            } else {
+                out.push_str(&format!(
+                    "{:08x}-{:08x} {r}{w}{x}p 00000000 00:00 0\n",
+                    m.base,
+                    m.base + m.size as u64
+                ));
+            }
         }
         out.into_bytes()
     }
@@ -334,6 +391,30 @@ impl LinuxFileSystem {
             }
         }
         Some(host_path)
+    }
+    pub fn dup_fd(&mut self, oldfd: i32, newfd: Option<i32>) -> i32 {
+        if !self.fds.contains_key(&oldfd) {
+            return -9; // -EBADF
+        }
+        if let Some(target) = newfd {
+            if target < 0 {
+                return -9;
+            }
+            if target == oldfd {
+                return target;
+            }
+            self.fds.insert(target, Box::new(NullZeroFileIO { is_zero: false }));
+            return target;
+        }
+        self.insert_fd(Box::new(NullZeroFileIO { is_zero: false }))
+    }
+
+    pub fn proc_name(&self) -> &str {
+        &self.proc_name
+    }
+
+    pub fn root_dir(&self) -> Option<&PathBuf> {
+        self.root_dir.as_ref()
     }
 }
 
@@ -372,6 +453,8 @@ impl FileSystem for LinuxFileSystem {
                             std::fs::create_dir_all(parent)?;
                         }
                         Box::new(SimpleFileIO::open(host_path, oflags | 0o100)?)
+                    } else if host_path.is_dir() {
+                        Box::new(DirectoryFileIO::open(&host_path)?)
                     } else if host_path.is_file() || (oflags & 0o100) != 0 {
                         Box::new(SimpleFileIO::open(host_path, oflags)?)
                     } else {

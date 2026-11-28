@@ -1,4 +1,4 @@
-use unidbg_api::arm::backend::Backend;
+use unidbg_api::arm::backend::{Arm64Reg, ArmReg, Backend};
 use unidbg_api::arm::Arch;
 use unidbg_api::error::Result;
 
@@ -73,6 +73,123 @@ impl VaList {
             Arch::Arm32 => Self::read_32(backend, va_list_addr, &shorty),
             Arch::Arm64 => Self::read_64(backend, va_list_addr, &shorty),
         }
+    }
+
+    /// Read `Call*MethodA` / `NewObjectA` `const jvalue *args` array (8 bytes per `jvalue` union slot).
+    pub fn read_array(
+        backend: &dyn Backend,
+        jvalue_addr: u64,
+        signature: &str,
+    ) -> Result<Vec<JniArg>> {
+        let shorty = parse_param_shorty(signature);
+        if shorty.is_empty() || jvalue_addr == 0 {
+            return Ok(Vec::new());
+        }
+        let mut args = Vec::with_capacity(shorty.len());
+        for (i, &c) in shorty.iter().enumerate() {
+            let mut b = [0u8; 8];
+            backend.mem_read(jvalue_addr + (i as u64) * 8, &mut b)?;
+            match c {
+                'J' => args.push(JniArg::Long(i64::from_le_bytes(b))),
+                'F' => args.push(JniArg::Float(f32::from_bits(u32::from_le_bytes(b[..4].try_into().unwrap())))),
+                'D' => args.push(JniArg::Double(f64::from_le_bytes(b))),
+                'L' | '[' => args.push(JniArg::Object(u64::from_le_bytes(b) as i64)),
+                _ => args.push(JniArg::Int(i32::from_le_bytes(b[..4].try_into().unwrap()))),
+            }
+        }
+        Ok(args)
+    }
+
+    /// Read variadic `Call*Method(env, target, mid, ...)` arguments starting at `first_gpr_idx` (typically `3`).
+    pub fn read_variadic(
+        arch: Arch,
+        backend: &dyn Backend,
+        first_gpr_idx: usize,
+        signature: &str,
+    ) -> Result<Vec<JniArg>> {
+        let shorty = parse_param_shorty(signature);
+        if shorty.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut args = Vec::with_capacity(shorty.len());
+        match arch {
+            Arch::Arm64 => {
+                const REGS: [Arm64Reg; 8] = [
+                    Arm64Reg::X0, Arm64Reg::X1, Arm64Reg::X2, Arm64Reg::X3,
+                    Arm64Reg::X4, Arm64Reg::X5, Arm64Reg::X6, Arm64Reg::X7,
+                ];
+                let mut gpr = first_gpr_idx;
+                let mut sp = backend.reg_read(Arm64Reg::SP as u32)?;
+                for &c in &shorty {
+                    let val = if gpr < REGS.len() {
+                        let v = backend.reg_read(REGS[gpr] as u32)?;
+                        gpr += 1;
+                        v
+                    } else {
+                        let mut b = [0u8; 8];
+                        backend.mem_read(sp, &mut b)?;
+                        sp += 8;
+                        u64::from_le_bytes(b)
+                    };
+                    match c {
+                        'J' => args.push(JniArg::Long(val as i64)),
+                        'F' => args.push(JniArg::Float(f32::from_bits(val as u32))),
+                        'D' => args.push(JniArg::Double(f64::from_bits(val))),
+                        'L' | '[' => args.push(JniArg::Object(val as i64)),
+                        _ => args.push(JniArg::Int(val as i32)),
+                    }
+                }
+            }
+            Arch::Arm32 => {
+                const REGS: [ArmReg; 4] = [ArmReg::R0, ArmReg::R1, ArmReg::R2, ArmReg::R3];
+                let mut idx = first_gpr_idx;
+                let mut sp = backend.reg_read(ArmReg::SP as u32)?;
+                let next_u32 = |idx: &mut usize, sp: &mut u64| -> Result<u32> {
+                    if *idx < REGS.len() {
+                        let v = backend.reg_read(REGS[*idx] as u32)? as u32;
+                        *idx += 1;
+                        Ok(v)
+                    } else {
+                        let mut b = [0u8; 4];
+                        backend.mem_read(*sp, &mut b)?;
+                        *sp += 4;
+                        Ok(u32::from_le_bytes(b))
+                    }
+                };
+                for &c in &shorty {
+                    match c {
+                        'J' | 'D' => {
+                            if idx < REGS.len() && (idx & 1) == 1 {
+                                idx += 1;
+                            } else if idx >= REGS.len() && (sp & 7) != 0 {
+                                sp = (sp + 7) & !7;
+                            }
+                            let lo = next_u32(&mut idx, &mut sp)? as u64;
+                            let hi = next_u32(&mut idx, &mut sp)? as u64;
+                            let bits = (hi << 32) | lo;
+                            if c == 'J' {
+                                args.push(JniArg::Long(bits as i64));
+                            } else {
+                                args.push(JniArg::Double(f64::from_bits(bits)));
+                            }
+                        }
+                        'F' => {
+                            let w = next_u32(&mut idx, &mut sp)?;
+                            args.push(JniArg::Float(f32::from_bits(w)));
+                        }
+                        'L' | '[' => {
+                            let w = next_u32(&mut idx, &mut sp)?;
+                            args.push(JniArg::Object(w as i64));
+                        }
+                        _ => {
+                            let w = next_u32(&mut idx, &mut sp)?;
+                            args.push(JniArg::Int(w as i32));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(args)
     }
 
     fn read_32(backend: &dyn Backend, mut ap: u64, shorty: &[char]) -> Result<Vec<JniArg>> {

@@ -1,6 +1,9 @@
 use crate::elf_loader::{AndroidElfLoader, ElfLibraryFile};
 use crate::fs::LinuxFileSystem;
-use crate::ld::{CallocSvc, DlOpenSvc, DlSymSvc, FreeSvc, MallocSvc, ReallocSvc};
+use crate::ld::{
+    register_dl_iterate_phdr, CallocSvc, DlAddrSvc, DlCloseSvc, DlErrorSvc, DlOpenSvc, DlSymSvc,
+    FreeSvc, MallocSvc, ReallocSvc,
+};
 use crate::module::LinuxModule;
 use crate::resolver::AndroidResolver;
 use crate::syscall::{AndroidSyscallHandler, ClonedThread};
@@ -13,6 +16,7 @@ use unidbg_api::arm::backend::{Arm64Reg, ArmReg, Backend, MemoryPerm};
 use unidbg_api::arm::{Arch, ArmMode};
 use unidbg_api::emulator::{Emulator, EmulatorCore, Family};
 use unidbg_api::error::Result;
+use unidbg_api::pointer::UnidbgPointer;
 use unidbg_api::spi::LibraryFile;
 
 /// High-level Android emulator (`AndroidEmulator` + `AndroidEmulatorBuilder`).
@@ -64,9 +68,22 @@ impl AndroidEmulator {
 
         let loader = Rc::new(RefCell::new(AndroidElfLoader::new(arch)));
 
+        let search_dirs = resolver
+            .as_ref()
+            .map(|r| r.search_dirs().to_vec())
+            .unwrap_or_default();
+
         // Register virtual linker & system property SVC hooks
         let dlsym_addr = core.register_svc(Box::new(DlSymSvc::new(arch, loader.clone())))?;
-        let dlopen_addr = core.register_svc(Box::new(DlOpenSvc::new(arch, loader.clone())))?;
+        let dlopen_addr = core.register_svc(Box::new(DlOpenSvc::with_search_dirs(
+            arch,
+            loader.clone(),
+            search_dirs,
+        )))?;
+        let dladdr_addr = core.register_svc(Box::new(DlAddrSvc::new(arch, loader.clone())))?;
+        let dlerror_addr = core.register_svc(Box::new(DlErrorSvc))?;
+        let dlclose_addr = core.register_svc(Box::new(DlCloseSvc))?;
+        let dl_iterate_phdr_addr = register_dl_iterate_phdr(&mut core, arch, loader.clone())?;
         let prop_get_addr = core.register_svc(Box::new(SystemPropertyGetSvc::new(arch, sys_props)))?;
         let malloc_addr = core.register_svc(Box::new(MallocSvc(arch)))?;
         let calloc_addr = core.register_svc(Box::new(CallocSvc(arch)))?;
@@ -77,6 +94,10 @@ impl AndroidEmulator {
             let mut l = loader.borrow_mut();
             l.register_hook_symbol("dlsym", dlsym_addr);
             l.register_hook_symbol("dlopen", dlopen_addr);
+            l.register_hook_symbol("dladdr", dladdr_addr);
+            l.register_hook_symbol("dlerror", dlerror_addr);
+            l.register_hook_symbol("dlclose", dlclose_addr);
+            l.register_hook_symbol("dl_iterate_phdr", dl_iterate_phdr_addr);
             l.register_hook_symbol("__system_property_get", prop_get_addr);
             l.register_hook_symbol("malloc", malloc_addr);
             l.register_hook_symbol("calloc", calloc_addr);
@@ -107,8 +128,24 @@ impl AndroidEmulator {
         let envp_ptr = tls_addr + 0x2380;
         let auxv_ptr = tls_addr + 0x2400;
         let preinit_ptr = tls_addr + 0x2500;
-        let aux_entries: [(u64, u64); 7] = [
+        let env_str_base = tls_addr + 0x2600;
+        let envs = [
+            "ANDROID_DATA=/data",
+            "ANDROID_ROOT=/system",
+            "PATH=/sbin:/vendor/bin:/system/sbin:/system/bin:/system/xbin",
+        ];
+        let ptr_sz = if arch == Arch::Arm64 { 8usize } else { 4usize };
+        let mut env_str_cursor = env_str_base;
+        let mut env_ptrs = Vec::with_capacity(envs.len());
+        for env in envs {
+            UnidbgPointer::new(env_str_cursor, ptr_sz).write_cstr(core.backend_mut(), env)?;
+            env_ptrs.push(env_str_cursor);
+            env_str_cursor += (env.len() + 1) as u64;
+        }
+        let hwcap: u64 = if arch == Arch::Arm64 { 0xff } else { 0x1fb };
+        let aux_entries: [(u64, u64); 8] = [
             (6, 4096),        // AT_PAGESZ
+            (16, hwcap),      // AT_HWCAP
             (25, random_ptr), // AT_RANDOM
             (11, 1000),       // AT_UID
             (12, 1000),       // AT_EUID
@@ -127,7 +164,10 @@ impl AndroidEmulator {
 
                 core.backend_mut().mem_write(argv_ptr, &prog_name_ptr.to_le_bytes())?;
                 core.backend_mut().mem_write(argv_ptr + 8, &0u64.to_le_bytes())?;
-                core.backend_mut().mem_write(envp_ptr, &0u64.to_le_bytes())?;
+                for (i, p) in env_ptrs.iter().enumerate() {
+                    core.backend_mut().mem_write(envp_ptr + (i as u64) * 8, &p.to_le_bytes())?;
+                }
+                core.backend_mut().mem_write(envp_ptr + (env_ptrs.len() as u64) * 8, &0u64.to_le_bytes())?;
                 for (i, (k, v)) in aux_entries.iter().enumerate() {
                     let off = (i as u64) * 16;
                     core.backend_mut().mem_write(auxv_ptr + off, &k.to_le_bytes())?;
@@ -146,7 +186,10 @@ impl AndroidEmulator {
 
                 core.backend_mut().mem_write(argv_ptr, &(prog_name_ptr as u32).to_le_bytes())?;
                 core.backend_mut().mem_write(argv_ptr + 4, &0u32.to_le_bytes())?;
-                core.backend_mut().mem_write(envp_ptr, &0u32.to_le_bytes())?;
+                for (i, p) in env_ptrs.iter().enumerate() {
+                    core.backend_mut().mem_write(envp_ptr + (i as u64) * 4, &(*p as u32).to_le_bytes())?;
+                }
+                core.backend_mut().mem_write(envp_ptr + (env_ptrs.len() as u64) * 4, &0u32.to_le_bytes())?;
                 for (i, (k, v)) in aux_entries.iter().enumerate() {
                     let off = (i as u64) * 8;
                     core.backend_mut().mem_write(auxv_ptr + off, &(*k as u32).to_le_bytes())?;
@@ -190,26 +233,54 @@ impl AndroidEmulator {
     }
 
     pub fn call_init_functions(&mut self, module: &LinuxModule) -> Result<()> {
-        if self.core.arch() == Arch::Arm64 {
-            let pending: Vec<(String, Vec<u64>)> = {
-                let loader = self.loader.borrow();
-                loader
-                    .modules()
-                    .iter()
-                    .filter(|m| !self.initialized_modules.contains(&m.name))
-                    .map(|m| (m.name.clone(), m.init_functions.clone()))
-                    .collect()
-            };
-            for (name, inits) in pending {
-                self.initialized_modules.insert(name);
-                for init_addr in inits {
-                    if init_addr != 0 {
-                        let _ = self.call_function(init_addr, &[])?;
+        let arch = self.core.arch();
+        let pending: Vec<(String, Vec<(u64, u64)>, Vec<u64>)> = {
+            let loader = self.loader.borrow();
+            loader
+                .modules()
+                .iter()
+                .filter(|m| {
+                    !self.initialized_modules.contains(&m.name)
+                        && (m.name == module.name || !loader.has_unresolved_symbols(&m.name))
+                })
+                .map(|m| {
+                    (
+                        m.name.clone(),
+                        m.irelative_relocs.clone(),
+                        m.init_functions.clone(),
+                    )
+                })
+                .collect()
+        };
+        for (name, irels, inits) in pending {
+            self.initialized_modules.insert(name);
+            for (slot, resolver) in irels {
+                if resolver != 0 {
+                    let resolved = self.call_function(resolver, &[])?;
+                    if arch == Arch::Arm64 {
+                        self.core.backend_mut().mem_write(slot, &resolved.to_le_bytes())?;
+                    } else {
+                        self.core.backend_mut().mem_write(slot, &(resolved as u32).to_le_bytes())?;
                     }
+                }
+            }
+            for init_addr in inits {
+                if init_addr != 0 {
+                    let _ = self.call_function(init_addr, &[])?;
                 }
             }
         }
         if self.initialized_modules.insert(module.name.clone()) {
+            for &(slot, resolver) in &module.irelative_relocs {
+                if resolver != 0 {
+                    let resolved = self.call_function(resolver, &[])?;
+                    if arch == Arch::Arm64 {
+                        self.core.backend_mut().mem_write(slot, &resolved.to_le_bytes())?;
+                    } else {
+                        self.core.backend_mut().mem_write(slot, &(resolved as u32).to_le_bytes())?;
+                    }
+                }
+            }
             for &init_addr in &module.init_functions {
                 if init_addr != 0 {
                     let _ = self.call_function(init_addr, &[])?;

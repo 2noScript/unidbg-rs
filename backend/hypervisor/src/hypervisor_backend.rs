@@ -33,6 +33,10 @@ mod darwin_arm64 {
         exception: HvVcpuExitException,
     }
 
+    const HV_SYS_REG_CPACR_EL1: u16 = 0xc082;
+    const HV_SYS_REG_SP_EL0: u16 = 0xc208;
+    const HV_SYS_REG_TPIDR_EL0: u16 = 0xde82;
+
     #[link(name = "Hypervisor", kind = "framework")]
     extern "C" {
         fn hv_vm_create(config: *mut c_void) -> HvReturn;
@@ -49,44 +53,54 @@ mod darwin_arm64 {
         fn hv_vcpu_run(vcpu: HvVcpu) -> HvReturn;
         fn hv_vcpu_get_reg(vcpu: HvVcpu, reg: u32, value: *mut u64) -> HvReturn;
         fn hv_vcpu_set_reg(vcpu: HvVcpu, reg: u32, value: u64) -> HvReturn;
+        fn hv_vcpu_get_sys_reg(vcpu: HvVcpu, reg: u16, value: *mut u64) -> HvReturn;
+        fn hv_vcpu_set_sys_reg(vcpu: HvVcpu, reg: u16, value: u64) -> HvReturn;
         fn hv_vcpu_set_trap_debug_exceptions(vcpu: HvVcpu, value: bool) -> HvReturn;
     }
 
-    fn hv_reg(reg: u32) -> Result<u32> {
+    enum HvRegKind {
+        Gp(u32),
+        Sys(u16),
+    }
+
+    fn hv_reg(reg: u32) -> Result<HvRegKind> {
         match reg {
-            x if x == Arm64Reg::X0 as u32 => Ok(0),
-            x if x == Arm64Reg::X1 as u32 => Ok(1),
-            x if x == Arm64Reg::X2 as u32 => Ok(2),
-            x if x == Arm64Reg::X3 as u32 => Ok(3),
-            x if x == Arm64Reg::X4 as u32 => Ok(4),
-            x if x == Arm64Reg::X5 as u32 => Ok(5),
-            x if x == Arm64Reg::X6 as u32 => Ok(6),
-            x if x == Arm64Reg::X7 as u32 => Ok(7),
-            x if x == Arm64Reg::X8 as u32 => Ok(8),
-            x if x == Arm64Reg::X9 as u32 => Ok(9),
-            x if x == Arm64Reg::X10 as u32 => Ok(10),
-            x if x == Arm64Reg::X11 as u32 => Ok(11),
-            x if x == Arm64Reg::X12 as u32 => Ok(12),
-            x if x == Arm64Reg::X13 as u32 => Ok(13),
-            x if x == Arm64Reg::X14 as u32 => Ok(14),
-            x if x == Arm64Reg::X15 as u32 => Ok(15),
-            x if x == Arm64Reg::X16 as u32 => Ok(16),
-            x if x == Arm64Reg::X17 as u32 => Ok(17),
-            x if x == Arm64Reg::X18 as u32 => Ok(18),
-            x if x == Arm64Reg::X19 as u32 => Ok(19),
-            x if x == Arm64Reg::X20 as u32 => Ok(20),
-            x if x == Arm64Reg::X21 as u32 => Ok(21),
-            x if x == Arm64Reg::X22 as u32 => Ok(22),
-            x if x == Arm64Reg::X23 as u32 => Ok(23),
-            x if x == Arm64Reg::X24 as u32 => Ok(24),
-            x if x == Arm64Reg::X25 as u32 => Ok(25),
-            x if x == Arm64Reg::X26 as u32 => Ok(26),
-            x if x == Arm64Reg::X27 as u32 => Ok(27),
-            x if x == Arm64Reg::X28 as u32 => Ok(28),
-            x if x == Arm64Reg::X29 as u32 => Ok(29),
-            x if x == Arm64Reg::X30 as u32 => Ok(30),
-            x if x == Arm64Reg::PC as u32 => Ok(31),
-            x if x == Arm64Reg::NZCV as u32 => Ok(34), // HV_REG_CPSR
+            x if x == Arm64Reg::X0 as u32 => Ok(HvRegKind::Gp(0)),
+            x if x == Arm64Reg::X1 as u32 => Ok(HvRegKind::Gp(1)),
+            x if x == Arm64Reg::X2 as u32 => Ok(HvRegKind::Gp(2)),
+            x if x == Arm64Reg::X3 as u32 => Ok(HvRegKind::Gp(3)),
+            x if x == Arm64Reg::X4 as u32 => Ok(HvRegKind::Gp(4)),
+            x if x == Arm64Reg::X5 as u32 => Ok(HvRegKind::Gp(5)),
+            x if x == Arm64Reg::X6 as u32 => Ok(HvRegKind::Gp(6)),
+            x if x == Arm64Reg::X7 as u32 => Ok(HvRegKind::Gp(7)),
+            x if x == Arm64Reg::X8 as u32 => Ok(HvRegKind::Gp(8)),
+            x if x == Arm64Reg::X9 as u32 => Ok(HvRegKind::Gp(9)),
+            x if x == Arm64Reg::X10 as u32 => Ok(HvRegKind::Gp(10)),
+            x if x == Arm64Reg::X11 as u32 => Ok(HvRegKind::Gp(11)),
+            x if x == Arm64Reg::X12 as u32 => Ok(HvRegKind::Gp(12)),
+            x if x == Arm64Reg::X13 as u32 => Ok(HvRegKind::Gp(13)),
+            x if x == Arm64Reg::X14 as u32 => Ok(HvRegKind::Gp(14)),
+            x if x == Arm64Reg::X15 as u32 => Ok(HvRegKind::Gp(15)),
+            x if x == Arm64Reg::X16 as u32 => Ok(HvRegKind::Gp(16)),
+            x if x == Arm64Reg::X17 as u32 => Ok(HvRegKind::Gp(17)),
+            x if x == Arm64Reg::X18 as u32 => Ok(HvRegKind::Gp(18)),
+            x if x == Arm64Reg::X19 as u32 => Ok(HvRegKind::Gp(19)),
+            x if x == Arm64Reg::X20 as u32 => Ok(HvRegKind::Gp(20)),
+            x if x == Arm64Reg::X21 as u32 => Ok(HvRegKind::Gp(21)),
+            x if x == Arm64Reg::X22 as u32 => Ok(HvRegKind::Gp(22)),
+            x if x == Arm64Reg::X23 as u32 => Ok(HvRegKind::Gp(23)),
+            x if x == Arm64Reg::X24 as u32 => Ok(HvRegKind::Gp(24)),
+            x if x == Arm64Reg::X25 as u32 => Ok(HvRegKind::Gp(25)),
+            x if x == Arm64Reg::X26 as u32 => Ok(HvRegKind::Gp(26)),
+            x if x == Arm64Reg::X27 as u32 => Ok(HvRegKind::Gp(27)),
+            x if x == Arm64Reg::X28 as u32 => Ok(HvRegKind::Gp(28)),
+            x if x == Arm64Reg::X29 as u32 => Ok(HvRegKind::Gp(29)),
+            x if x == Arm64Reg::X30 as u32 => Ok(HvRegKind::Gp(30)),
+            x if x == Arm64Reg::PC as u32 => Ok(HvRegKind::Gp(31)),
+            x if x == Arm64Reg::NZCV as u32 => Ok(HvRegKind::Gp(34)), // HV_REG_CPSR
+            x if x == Arm64Reg::SP as u32 => Ok(HvRegKind::Sys(HV_SYS_REG_SP_EL0)),
+            x if x == Arm64Reg::TpidrEl0 as u32 => Ok(HvRegKind::Sys(HV_SYS_REG_TPIDR_EL0)),
+            x if x == Arm64Reg::CpacrEl1 as u32 => Ok(HvRegKind::Sys(HV_SYS_REG_CPACR_EL1)),
             _ => Err(UnidbgError::Backend(format!("unsupported HV reg {reg}"))),
         }
     }
@@ -168,6 +182,7 @@ mod darwin_arm64 {
                 return Err(UnidbgError::Backend(format!("hv_vcpu_create failed: {ret:#x}")));
             }
             unsafe {
+                let _ = hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_CPACR_EL1, 0x3 << 20);
                 let _ = hv_vcpu_set_trap_debug_exceptions(vcpu, true);
             }
             Ok(Self {
@@ -191,9 +206,11 @@ mod darwin_arm64 {
 
     impl Backend for HypervisorBackend {
         fn reg_read(&self, reg: u32) -> Result<u64> {
-            let r = hv_reg(reg)?;
             let mut val = 0u64;
-            let ret = unsafe { hv_vcpu_get_reg(self.vcpu, r, &mut val) };
+            let ret = match hv_reg(reg)? {
+                HvRegKind::Gp(r) => unsafe { hv_vcpu_get_reg(self.vcpu, r, &mut val) },
+                HvRegKind::Sys(r) => unsafe { hv_vcpu_get_sys_reg(self.vcpu, r, &mut val) },
+            };
             if ret != HV_SUCCESS {
                 return Err(UnidbgError::Backend(format!("hv_vcpu_get_reg failed: {ret:#x}")));
             }
@@ -201,8 +218,10 @@ mod darwin_arm64 {
         }
 
         fn reg_write(&mut self, reg: u32, value: u64) -> Result<()> {
-            let r = hv_reg(reg)?;
-            let ret = unsafe { hv_vcpu_set_reg(self.vcpu, r, value) };
+            let ret = match hv_reg(reg)? {
+                HvRegKind::Gp(r) => unsafe { hv_vcpu_set_reg(self.vcpu, r, value) },
+                HvRegKind::Sys(r) => unsafe { hv_vcpu_set_sys_reg(self.vcpu, r, value) },
+            };
             if ret != HV_SUCCESS {
                 return Err(UnidbgError::Backend(format!("hv_vcpu_set_reg failed: {ret:#x}")));
             }

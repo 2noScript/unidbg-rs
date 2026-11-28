@@ -62,6 +62,7 @@ pub struct MemoryManager {
     arch: Arch,
     pointer_size: usize,
     regions: RangeMap<u64, MemoryPerm>,
+    labels: RangeMap<u64, String>,
     mmap_base: u64,
     mmap_end: u64,
     stack_base: u64,
@@ -99,6 +100,7 @@ impl MemoryManager {
             arch,
             pointer_size,
             regions: RangeMap::new(),
+            labels: RangeMap::new(),
             mmap_base,
             mmap_end,
             stack_base,
@@ -119,6 +121,72 @@ impl MemoryManager {
 
     pub fn pointer_size(&self) -> usize {
         self.pointer_size
+    }
+
+    pub fn set_region_label(&mut self, addr: u64, size: usize, label: impl Into<String>) {
+        if size > 0 {
+            self.labels.insert(addr..addr + size as u64, label.into());
+        }
+    }
+
+    pub fn labeled_memory_maps(&self) -> Vec<(MemoryMap, Option<String>)> {
+        self.regions
+            .iter()
+            .map(|(range, perm)| {
+                let label = self.labels.get(&range.start).cloned();
+                (
+                    MemoryMap {
+                        base: range.start,
+                        size: (range.end - range.start) as usize,
+                        perm: *perm,
+                    },
+                    label,
+                )
+            })
+            .collect()
+    }
+
+    /// Map memory respecting `MAP_FIXED`: if `start != 0 && !fixed`, treats `start` as a hint.
+    pub fn mmap_with_flags(
+        &mut self,
+        backend: &mut dyn Backend,
+        start: u64,
+        length: usize,
+        perm: MemoryPerm,
+        fixed: bool,
+    ) -> Result<u64> {
+        if length == 0 {
+            return Err(UnidbgError::Backend("mmap length cannot be zero".into()));
+        }
+        let aligned_len = align_up(length as u64, PAGE_SIZE as u64) as usize;
+
+        let addr = if start == 0 {
+            self.regions
+                .gaps(&(self.mmap_base..self.mmap_end))
+                .find(|gap| (gap.end - gap.start) >= aligned_len as u64)
+                .map(|gap| gap.start)
+                .ok_or_else(|| UnidbgError::Backend("out of mmap address space".into()))?
+        } else {
+            let aligned_start = align_down(start, PAGE_SIZE as u64);
+            let end = aligned_start + aligned_len as u64;
+            if fixed {
+                if self.regions.overlaps(&(aligned_start..end)) {
+                    self.munmap(backend, aligned_start, aligned_len)?;
+                }
+                aligned_start
+            } else if !self.regions.overlaps(&(aligned_start..end)) {
+                aligned_start
+            } else {
+                self.regions
+                    .gaps(&(self.mmap_base..self.mmap_end))
+                    .find(|gap| (gap.end - gap.start) >= aligned_len as u64)
+                    .map(|gap| gap.start)
+                    .ok_or_else(|| UnidbgError::Backend("out of mmap address space".into()))?
+            }
+        };
+
+        self.map_region(backend, addr, aligned_len, perm)?;
+        Ok(addr)
     }
 
     fn map_region(&mut self, backend: &mut dyn Backend, addr: u64, size: usize, perm: MemoryPerm) -> Result<()> {
@@ -167,28 +235,7 @@ impl Memory for MemoryManager {
     }
 
     fn mmap(&mut self, backend: &mut dyn Backend, start: u64, length: usize, perm: MemoryPerm) -> Result<u64> {
-        if length == 0 {
-            return Err(UnidbgError::Backend("mmap length cannot be zero".into()));
-        }
-        let aligned_len = align_up(length as u64, PAGE_SIZE as u64) as usize;
-
-        let addr = if start == 0 {
-            self.regions
-                .gaps(&(self.mmap_base..self.mmap_end))
-                .find(|gap| (gap.end - gap.start) >= aligned_len as u64)
-                .map(|gap| gap.start)
-                .ok_or_else(|| UnidbgError::Backend("out of mmap address space".into()))?
-        } else {
-            let aligned_start = align_down(start, PAGE_SIZE as u64);
-            let end = aligned_start + aligned_len as u64;
-            if self.regions.overlaps(&(aligned_start..end)) {
-                self.munmap(backend, aligned_start, aligned_len)?;
-            }
-            aligned_start
-        };
-
-        self.map_region(backend, addr, aligned_len, perm)?;
-        Ok(addr)
+        self.mmap_with_flags(backend, start, length, perm, start != 0)
     }
 
     fn munmap(&mut self, backend: &mut dyn Backend, start: u64, length: usize) -> Result<()> {
@@ -209,6 +256,7 @@ impl Memory for MemoryManager {
             backend.mem_unmap(seg_start, (seg_end - seg_start) as usize)?;
         }
         self.regions.remove(aligned_start..end);
+        self.labels.remove(aligned_start..end);
         Ok(())
     }
 

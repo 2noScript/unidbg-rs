@@ -5,6 +5,19 @@ All notable changes to `unidbg-rs` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.2] - 2026-11-29
+
+### Fixed
+- **ELF Relocation & Dynamic Linker (`unidbg-android`)**:
+  - Fixed `AndroidElfLoader::apply_relocs` precedence so defined symbols in the current module resolve locally before falling back to dependencies/globals, preventing cross-library symbol collisions (e.g. `JNI_OnLoad`).
+  - Distinguished `STB_GLOBAL` vs `STB_WEAK`, ignored `STB_LOCAL` in `global_symbols`, tracked `R_AARCH64_IRELATIVE` / `R_ARM_IRELATIVE` resolvers, resolved sibling `.so` files relative to module path, and computed per-page `PT_LOAD` permission unions.
+  - Scoped `dlsym` to the requested module handle; implemented `dladdr`, `dlerror`, `dlclose`, `dlopen(NULL)`, and `dl_iterate_phdr`; passed default Android `envp` and `AT_HWCAP`; skipped init functions on dependencies with unresolved symbols.
+- **ARM/Thumb SVC, Memory & Hypervisor (`unidbg-api`, `unidbg-hypervisor`)**:
+  - Started Thumb SVC numbering at `1` with PC-based `dispatch_at` disambiguation, detected runtime Thumb `CPSR.T` transitions during `emulate`, honored `MAP_FIXED` in `mmap_with_flags`, tracked labeled memory maps, and fixed ARM64 Hypervisor system register IDs (`SP_EL0`, `TPIDR_EL0`, `CPACR_EL1`) + FP/SIMD enablement.
+- **Syscalls, VFS & DalvikVM/JNI (`unidbg-android`)**:
+  - Added/fixed `sys_mmap` (`MAP_FIXED` and file-backed), `sys_mremap`, `sys_writev`, `sys_readlinkat`, `sys_getcwd`, `sys_statfs64`, `sys_getdents64`, `sys_dup`, `sys_fcntl`, `sys_rt_sigaction`, `sys_rt_sigprocmask`, `sys_fstat` / `sys_newfstatat` (including directories and ARM32 `struct stat64`), `DirectoryFileIO`, and `/proc/self/maps` labels.
+  - Added JNI variadic/`va_list`/`jvalue*` method argument decoding, field getters/setters, exception handling (`Throw`, `ThrowNew`, `ExceptionOccurred`, `ExceptionClear`, `ExceptionCheck`), `ToReflectedMethod`, `GetStringLength`, and `GetStringChars`.
+
 ## [0.1.1] - 2026-11-18
 
 ### Added
