@@ -1,10 +1,11 @@
 pub mod arm32;
 pub mod arm64;
 
-use crate::fs::LinuxFileSystem;
+use crate::fs::{DirectoryFileIO, LinuxFileSystem};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 use unidbg_api::arm::backend::{Arm64Reg, ArmReg, Backend, MemoryPerm};
 use unidbg_api::arm::Arch;
 use unidbg_api::error::{Result, UnidbgError};
@@ -13,6 +14,20 @@ use unidbg_api::memory::{Memory, MemoryManager};
 use unidbg_api::pointer::UnidbgPointer;
 use unidbg_api::signal::SigSet;
 use unidbg_api::spi::SyscallHandler;
+
+pub const WAIT_MAGIC_STOP: i64 = 0x5741_4954;
+
+#[derive(Debug, Clone)]
+pub enum TaskWait {
+    Futex {
+        uaddr: u64,
+        wake_at: Option<Instant>,
+    },
+    Sleep {
+        wake_at: Instant,
+        resume_x0: Option<u64>,
+    },
+}
 
 const PROT_READ: u64 = 1;
 const PROT_WRITE: u64 = 2;
@@ -47,22 +62,28 @@ pub struct AndroidSyscallHandler {
     tid: u32,
     pub(crate) pending_threads: Rc<RefCell<Vec<ClonedThread>>>,
     pub(crate) in_spawned_thread: Rc<RefCell<bool>>,
+    pub(crate) pending_wait: Rc<RefCell<Option<TaskWait>>>,
+    pub(crate) futex_wakes: Rc<RefCell<HashMap<u64, u32>>>,
+    pub(crate) thread_deadline: Rc<RefCell<Option<Instant>>>,
+    dir_eof_fds: HashSet<i32>,
+    dumpable: i64,
+    no_new_privs: bool,
     pub(crate) sig_mask: SigSet,
     pub(crate) sig_actions: HashMap<i32, SigAction>,
 }
 
 impl AndroidSyscallHandler {
     pub fn new(arch: Arch, fs: Rc<RefCell<LinuxFileSystem>>, pid: u32) -> Self {
-        Self {
+        Self::with_scheduler_state(
             arch,
             fs,
             pid,
-            tid: pid,
-            pending_threads: Rc::new(RefCell::new(Vec::new())),
-            in_spawned_thread: Rc::new(RefCell::new(false)),
-            sig_mask: SigSet::default(),
-            sig_actions: HashMap::new(),
-        }
+            Rc::new(RefCell::new(Vec::new())),
+            Rc::new(RefCell::new(false)),
+            Rc::new(RefCell::new(None)),
+            Rc::new(RefCell::new(HashMap::new())),
+            Rc::new(RefCell::new(None)),
+        )
     }
 
     pub fn with_thread_state(
@@ -72,6 +93,28 @@ impl AndroidSyscallHandler {
         pending_threads: Rc<RefCell<Vec<ClonedThread>>>,
         in_spawned_thread: Rc<RefCell<bool>>,
     ) -> Self {
+        Self::with_scheduler_state(
+            arch,
+            fs,
+            pid,
+            pending_threads,
+            in_spawned_thread,
+            Rc::new(RefCell::new(None)),
+            Rc::new(RefCell::new(HashMap::new())),
+            Rc::new(RefCell::new(None)),
+        )
+    }
+
+    pub fn with_scheduler_state(
+        arch: Arch,
+        fs: Rc<RefCell<LinuxFileSystem>>,
+        pid: u32,
+        pending_threads: Rc<RefCell<Vec<ClonedThread>>>,
+        in_spawned_thread: Rc<RefCell<bool>>,
+        pending_wait: Rc<RefCell<Option<TaskWait>>>,
+        futex_wakes: Rc<RefCell<HashMap<u64, u32>>>,
+        thread_deadline: Rc<RefCell<Option<Instant>>>,
+    ) -> Self {
         Self {
             arch,
             fs,
@@ -79,6 +122,12 @@ impl AndroidSyscallHandler {
             tid: pid,
             pending_threads,
             in_spawned_thread,
+            pending_wait,
+            futex_wakes,
+            thread_deadline,
+            dir_eof_fds: HashSet::new(),
+            dumpable: 1,
+            no_new_privs: false,
             sig_mask: SigSet::default(),
             sig_actions: HashMap::new(),
         }
@@ -135,22 +184,67 @@ impl AndroidSyscallHandler {
             path = ".".to_string();
         }
         let mut fs = self.fs.borrow_mut();
+        if (oflags & 0o100) != 0 && path.starts_with("/data/") {
+            if let Some(host) = fs.contained_path(&path) {
+                if let Some(parent) = host.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+            }
+        }
         fs.update_labeled_maps(memory.labeled_memory_maps());
         let fd = fs.open(&path, oflags)?;
         Ok(fd as i64)
     }
 
     pub(crate) fn sys_close(&mut self, fd: i32) -> Result<i64> {
+        self.dir_eof_fds.remove(&fd);
         self.fs.borrow_mut().close(fd)?;
         Ok(0)
     }
 
     pub(crate) fn sys_lseek(&mut self, fd: i32, offset: i64, whence: i32) -> Result<i64> {
+        if offset == 0 && whence == 0 {
+            self.dir_eof_fds.remove(&fd);
+        }
         let mut fs = self.fs.borrow_mut();
         let Some(io) = fs.get(fd) else {
             return Ok(-9);
         };
         io.lseek(offset, whence)
+    }
+
+    pub(crate) fn sys_mkdirat(&mut self, backend: &dyn Backend, dirfd: i32, path_addr: u64) -> Result<i64> {
+        if dirfd != AT_FDCWD || path_addr == 0 {
+            return Ok(0);
+        }
+        let path = UnidbgPointer::new(path_addr, self.ptr_size()).read_cstr(backend)?;
+        let fs = self.fs.borrow();
+        if fs.root_dir().is_some() {
+            let Some(host) = fs.contained_path(&path) else {
+                return Ok(-13); // -EACCES
+            };
+            let _ = std::fs::create_dir_all(host);
+        }
+        Ok(0)
+    }
+
+    pub(crate) fn sys_unlinkat(&mut self, backend: &dyn Backend, dirfd: i32, path_addr: u64, flags: u32) -> Result<i64> {
+        if dirfd != AT_FDCWD || path_addr == 0 {
+            return Ok(0);
+        }
+        let path = UnidbgPointer::new(path_addr, self.ptr_size()).read_cstr(backend)?;
+        let fs = self.fs.borrow();
+        if fs.root_dir().is_some() {
+            let Some(host) = fs.contained_path(&path) else {
+                return Ok(-13); // -EACCES
+            };
+            if (flags & 0x200) != 0 {
+                let _ = std::fs::remove_dir(host);
+            } else {
+                let _ = std::fs::remove_file(host);
+            }
+        }
+        Ok(0)
     }
 
     pub(crate) fn sys_mmap(
@@ -292,7 +386,7 @@ impl AndroidSyscallHandler {
     }
 
     pub(crate) fn sys_getdents64(&mut self, backend: &mut dyn Backend, fd: i32, dirp: u64, count: usize) -> Result<i64> {
-        let entries = {
+        let (is_concrete_dir, start_idx, entries) = {
             let mut fs = self.fs.borrow_mut();
             let Some(io) = fs.get(fd) else {
                 return Ok(-9);
@@ -300,28 +394,52 @@ impl AndroidSyscallHandler {
             if !io.is_dir() {
                 return Ok(-20); // -ENOTDIR
             }
-            io.read_dir_entries()
+            if let Some(dir) = io.as_any_mut().downcast_mut::<DirectoryFileIO>() {
+                let (start, slice) = dir.remaining_entries();
+                (true, start, slice.to_vec())
+            } else if self.dir_eof_fds.contains(&fd) {
+                return Ok(0);
+            } else {
+                (false, 0, io.read_dir_entries())
+            }
         };
+        if entries.is_empty() {
+            return Ok(0);
+        }
         let mut out = Vec::new();
-        let mut off = 1u64;
+        let mut emitted = 0usize;
         for (idx, (name, is_dir)) in entries.into_iter().enumerate() {
             let reclen = ((19 + name.len() + 1 + 7) & !7) as u16;
             if out.len() + (reclen as usize) > count {
+                if emitted == 0 {
+                    return Ok(-22); // -EINVAL: buffer too small for next dirent
+                }
                 break;
             }
-            let d_ino = (idx as u64) + 1;
+            let abs_idx = start_idx + idx;
+            let d_ino = (abs_idx as u64) + 1;
+            let d_off = (abs_idx as u64) + 1;
             let d_type: u8 = if is_dir { 4 } else { 8 };
             let mut rec = vec![0u8; reclen as usize];
             rec[0..8].copy_from_slice(&d_ino.to_le_bytes());
-            rec[8..16].copy_from_slice(&off.to_le_bytes());
+            rec[8..16].copy_from_slice(&d_off.to_le_bytes());
             rec[16..18].copy_from_slice(&reclen.to_le_bytes());
             rec[18] = d_type;
             rec[19..19 + name.len()].copy_from_slice(name.as_bytes());
             out.extend_from_slice(&rec);
-            off += 1;
+            emitted += 1;
         }
         if !out.is_empty() && dirp != 0 {
             backend.mem_write(dirp, &out)?;
+        }
+        if is_concrete_dir {
+            if let Some(io) = self.fs.borrow_mut().get(fd) {
+                if let Some(dir) = io.as_any_mut().downcast_mut::<DirectoryFileIO>() {
+                    dir.advance(emitted);
+                }
+            }
+        } else if emitted > 0 {
+            self.dir_eof_fds.insert(fd);
         }
         Ok(out.len() as i64)
     }
@@ -582,17 +700,229 @@ impl AndroidSyscallHandler {
         }
         Ok(0)
     }
+
+    pub(crate) fn sys_socket(&self, domain: u64) -> i64 {
+        if domain == 2 || domain == 10 {
+            -97 // -EAFNOSUPPORT
+        } else {
+            -38 // -ENOSYS
+        }
+    }
+
+    pub(crate) fn sys_prctl(&mut self, opt: i32, arg2: u64) -> i64 {
+        match opt {
+            3 => self.dumpable, // PR_GET_DUMPABLE
+            4 => {
+                if arg2 != 0 && arg2 != 1 {
+                    -22 // -EINVAL
+                } else {
+                    self.dumpable = arg2 as i64;
+                    0
+                }
+            }
+            38 => {
+                if arg2 != 1 {
+                    -22
+                } else {
+                    self.no_new_privs = true;
+                    0
+                }
+            }
+            39 => i64::from(self.no_new_privs),
+            _ => 0,
+        }
+    }
+
+    pub(crate) fn sys_process_vm_readv(
+        &self,
+        backend: &mut dyn Backend,
+        local_iov: u64,
+        local_cnt: u64,
+        remote_iov: u64,
+        remote_cnt: u64,
+    ) -> i64 {
+        if local_iov == 0 || remote_iov == 0 || local_cnt == 0 || remote_cnt == 0 {
+            return 0;
+        }
+        let ptr_sz = self.ptr_size();
+        let stride = (ptr_sz * 2) as u64;
+        let read_word = |b: &dyn Backend, addr: u64| -> Option<u64> {
+            if ptr_sz == 8 {
+                let mut bytes = [0u8; 8];
+                b.mem_read(addr, &mut bytes).ok()?;
+                Some(u64::from_le_bytes(bytes))
+            } else {
+                let mut bytes = [0u8; 4];
+                b.mem_read(addr, &mut bytes).ok()?;
+                Some(u32::from_le_bytes(bytes) as u64)
+            }
+        };
+        let mut copied: i64 = 0;
+        let (mut li, mut ri, mut lo, mut ro) = (0u64, 0u64, 0u64, 0u64);
+        while li < local_cnt && ri < remote_cnt {
+            let Some(l_len) = read_word(backend, local_iov + li * stride + ptr_sz as u64) else {
+                return if copied > 0 { copied } else { -14 };
+            };
+            let Some(r_len) = read_word(backend, remote_iov + ri * stride + ptr_sz as u64) else {
+                return if copied > 0 { copied } else { -14 };
+            };
+            if lo == l_len {
+                li += 1;
+                lo = 0;
+                continue;
+            }
+            if ro == r_len {
+                ri += 1;
+                ro = 0;
+                continue;
+            }
+            let Some(r_base) = read_word(backend, remote_iov + ri * stride) else {
+                return if copied > 0 { copied } else { -14 };
+            };
+            let Some(l_base) = read_word(backend, local_iov + li * stride) else {
+                return if copied > 0 { copied } else { -14 };
+            };
+            let chunk = 4096usize.min((l_len - lo) as usize).min((r_len - ro) as usize);
+            let mut buf = vec![0u8; chunk];
+            if backend.mem_read(r_base + ro, &mut buf).is_err()
+                || backend.mem_write(l_base + lo, &buf).is_err()
+            {
+                return if copied > 0 { copied } else { -14 };
+            }
+            copied += chunk as i64;
+            lo += chunk as u64;
+            ro += chunk as u64;
+        }
+        copied
+    }
+
+    fn read_timespec(&self, backend: &dyn Backend, ptr: u64) -> Option<(i64, i64)> {
+        if ptr == 0 {
+            return None;
+        }
+        if self.arch == Arch::Arm64 {
+            let mut buf = [0u8; 16];
+            backend.mem_read(ptr, &mut buf).ok()?;
+            let sec = i64::from_le_bytes(buf[0..8].try_into().ok()?);
+            let nsec = i64::from_le_bytes(buf[8..16].try_into().ok()?);
+            Some((sec, nsec))
+        } else {
+            let mut buf = [0u8; 8];
+            backend.mem_read(ptr, &mut buf).ok()?;
+            let sec = i32::from_le_bytes(buf[0..4].try_into().ok()?) as i64;
+            let nsec = i32::from_le_bytes(buf[4..8].try_into().ok()?) as i64;
+            Some((sec, nsec))
+        }
+    }
+
+    pub(crate) fn sys_futex(
+        &mut self,
+        backend: &dyn Backend,
+        uaddr: u64,
+        raw_op: u32,
+        val: i32,
+        timeout_addr: u64,
+    ) -> Result<i64> {
+        let op = raw_op & 0x7f;
+        let in_thread = *self.in_spawned_thread.borrow();
+        if op == 0 || op == 9 {
+            let mut cur_buf = [0u8; 4];
+            if backend.mem_read(uaddr, &mut cur_buf).is_ok() {
+                let cur = i32::from_le_bytes(cur_buf);
+                if cur != val {
+                    return Ok(-11); // -EAGAIN
+                }
+            }
+            let mut wake_at = None;
+            if let Some((sec, nsec)) = self.read_timespec(backend, timeout_addr) {
+                if sec < 0 || nsec < 0 || nsec >= 1_000_000_000 {
+                    return Ok(-22); // -EINVAL
+                }
+                if op == 0 && sec == 0 && nsec < 1_000_000 {
+                    if in_thread {
+                        *self.pending_wait.borrow_mut() = Some(TaskWait::Futex {
+                            uaddr,
+                            wake_at: Some(Instant::now() + Duration::from_millis(1)),
+                        });
+                        return Err(UnidbgError::StopEmulator(WAIT_MAGIC_STOP));
+                    }
+                    return Ok(-110); // -ETIMEDOUT
+                }
+                wake_at = if op == 0 {
+                    Instant::now().checked_add(Duration::new(sec as u64, nsec as u32))
+                } else {
+                    Some(Instant::now() + Duration::from_millis(20))
+                };
+            }
+            if in_thread {
+                *self.pending_wait.borrow_mut() = Some(TaskWait::Futex { uaddr, wake_at });
+                return Err(UnidbgError::StopEmulator(WAIT_MAGIC_STOP));
+            }
+            return Ok(0);
+        }
+        if op == 1 || op == 10 {
+            let count = (val as u32).max(1);
+            let mut wakes = self.futex_wakes.borrow_mut();
+            let entry = wakes.entry(uaddr).or_insert(0);
+            *entry = entry.saturating_add(count);
+            return Ok(count.min(1) as i64);
+        }
+        Ok(0)
+    }
+
+    pub(crate) fn sys_sleep(&mut self, backend: &dyn Backend, ts_ptr: u64, is_abstime: bool) -> Result<i64> {
+        if !*self.in_spawned_thread.borrow() {
+            return Ok(0);
+        }
+        let ms = if is_abstime {
+            5
+        } else {
+            self.read_timespec(backend, ts_ptr)
+                .map(|(s, n)| {
+                    (s.max(0) as u64)
+                        .saturating_mul(1000)
+                        .saturating_add((n.max(0) as u64) / 1_000_000)
+                        .min(200)
+                })
+                .unwrap_or(5)
+        };
+        *self.pending_wait.borrow_mut() = Some(TaskWait::Sleep {
+            wake_at: Instant::now() + Duration::from_millis(ms),
+            resume_x0: Some(0),
+        });
+        Err(UnidbgError::StopEmulator(WAIT_MAGIC_STOP))
+    }
+
+    pub(crate) fn sys_sched_yield(&mut self) -> Result<i64> {
+        if *self.in_spawned_thread.borrow() {
+            *self.pending_wait.borrow_mut() = Some(TaskWait::Sleep {
+                wake_at: Instant::now(),
+                resume_x0: Some(0),
+            });
+            return Err(UnidbgError::StopEmulator(WAIT_MAGIC_STOP));
+        }
+        Ok(0)
+    }
 }
 
 impl SyscallHandler for AndroidSyscallHandler {
     fn handle(&mut self, backend: &mut dyn Backend, memory: &mut MemoryManager) -> Result<()> {
         match self.arch {
-            Arch::Arm64 => arm64::dispatch(self, backend, memory),
-            Arch::Arm32 => arm32::dispatch(self, backend, memory),
+            Arch::Arm64 => arm64::dispatch(self, backend, memory)?,
+            Arch::Arm32 => arm32::dispatch(self, backend, memory)?,
         }
-        .map_err(|e| match e {
-            UnidbgError::StopEmulator(_) => e,
-            other => other,
-        })
+        if *self.in_spawned_thread.borrow() {
+            if let Some(d) = *self.thread_deadline.borrow() {
+                if Instant::now() >= d {
+                    // Park after the syscall finishes so its return register stays intact on resume.
+                    *self.pending_wait.borrow_mut() = Some(TaskWait::Sleep {
+                        wake_at: d + Duration::from_millis(1),
+                        resume_x0: None,
+                    });
+                    return Err(UnidbgError::StopEmulator(WAIT_MAGIC_STOP));
+                }
+            }
+        }
+        Ok(())
     }
 }

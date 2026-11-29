@@ -234,9 +234,10 @@ impl FileIO for PipeFileIO {
     }
 }
 
-/// Host directory backed [`FileIO`] supporting `getdents64` and `fstat`.
+/// Host directory backed [`FileIO`] supporting `getdents64`, `lseek`, and `fstat`.
 pub struct DirectoryFileIO {
     entries: Vec<(String, bool)>,
+    pos: usize,
 }
 
 impl DirectoryFileIO {
@@ -249,7 +250,16 @@ impl DirectoryFileIO {
                 entries.push((name, is_dir));
             }
         }
-        Ok(Self { entries })
+        Ok(Self { entries, pos: 0 })
+    }
+
+    pub(crate) fn remaining_entries(&self) -> (usize, &[(String, bool)]) {
+        let start = self.pos.min(self.entries.len());
+        (start, &self.entries[start..])
+    }
+
+    pub(crate) fn advance(&mut self, count: usize) {
+        self.pos = self.pos.saturating_add(count).min(self.entries.len());
     }
 }
 
@@ -262,8 +272,16 @@ impl FileIO for DirectoryFileIO {
         Ok(0)
     }
 
-    fn lseek(&mut self, _offset: i64, _whence: i32) -> Result<i64> {
-        Ok(0)
+    fn lseek(&mut self, offset: i64, whence: i32) -> Result<i64> {
+        let base = match whence {
+            0 => 0i64,
+            1 => self.pos as i64,
+            2 => self.entries.len() as i64,
+            _ => return Ok(-22), // -EINVAL
+        };
+        let next = base.saturating_add(offset).clamp(0, self.entries.len() as i64) as usize;
+        self.pos = next;
+        Ok(next as i64)
     }
 
     fn is_dir(&self) -> bool {
@@ -416,6 +434,11 @@ impl LinuxFileSystem {
     pub fn root_dir(&self) -> Option<&PathBuf> {
         self.root_dir.as_ref()
     }
+
+    pub(crate) fn contained_path(&self, guest_path: &str) -> Option<PathBuf> {
+        let root = self.root_dir.as_ref()?;
+        Self::resolve_contained_path(root, guest_path)
+    }
 }
 
 impl FileSystem for LinuxFileSystem {
@@ -532,6 +555,28 @@ mod tests {
         let log_fd = fs.open("/dev/log/main", 0o2).unwrap();
         assert!(log_fd >= 3);
         assert!(root.join("dev/log/main").is_file());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn directory_file_io_tracks_cursor_and_lseek_rewinds() {
+        let root = std::env::temp_dir().join(format!("unidbg_rs_dir_cursor_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("alpha.txt"), b"a").unwrap();
+
+        let mut dir = DirectoryFileIO::open(&root).unwrap();
+        let (start, rem) = dir.remaining_entries();
+        assert_eq!(start, 0);
+        assert_eq!(rem.len(), 3);
+        dir.advance(2);
+        assert_eq!(dir.remaining_entries().0, 2);
+        assert_eq!(dir.remaining_entries().1.len(), 1);
+        dir.advance(1);
+        assert_eq!(dir.remaining_entries().1.len(), 0);
+        assert_eq!(dir.lseek(0, 0).unwrap(), 0);
+        assert_eq!(dir.remaining_entries().1.len(), 3);
 
         let _ = std::fs::remove_dir_all(&root);
     }

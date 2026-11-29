@@ -5,6 +5,17 @@ All notable changes to `unidbg-rs` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.3] - 2026-11-29
+
+### Fixed
+- **Directory EOF & `getdents64` Cursor (`unidbg-android`)**:
+  - Tracked per-handle read cursor (`pos`) and `lseek` (`SEEK_SET`/`SEEK_CUR`/`SEEK_END`) on `DirectoryFileIO`, plus `dir_eof_fds` fallback in `AndroidSyscallHandler::sys_getdents64`, preventing infinite `readdir()` loops.
+- **System Properties (`unidbg-android`)**:
+  - Registered real `__system_property_find` and `__system_property_read` hooks (`SystemPropertyFindSvc` / `SystemPropertyReadSvc`) in `AndroidEmulator::from_parts` and `SystemProperties::register` instead of `0`-returning stubs.
+- **Cooperative Thread Scheduler & Linux Syscalls (`unidbg-android`)**:
+  - Added `AndroidEmulator::run_threads_with_timeout` (and cooperative `run_threads` default) supporting `futex` wait/wake, `nanosleep` / `clock_nanosleep` (`TIMER_ABSTIME`), `sched_yield`, and post-syscall deadline parking (`WAIT_MAGIC_STOP`) with `resume_x0: None` so syscall return registers stay intact.
+  - Added real contained `mkdirat`/`mkdir`/`unlinkat`/`unlink`, `/data/` `O_CREAT` parent directory creation, `socket` (`-EAFNOSUPPORT` for `AF_INET`/`AF_INET6`), `process_vm_readv`, and `prctl` (`PR_GET/SET_DUMPABLE`, `PR_GET/SET_NO_NEW_PRIVS`) for both ARM64 and ARM32.
+
 ## [0.1.2] - 2026-11-29
 
 ### Fixed

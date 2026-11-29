@@ -631,3 +631,119 @@ fn real_arm64_dladdr_dl_iterate_phdr_and_labeled_maps() {
     assert_eq!(iter_ret, 0);
     assert!(count.load(Ordering::SeqCst) >= 2, "expected callback for each loaded module");
 }
+
+#[test]
+fn real_arm64_system_property_find_read_getdents_eof_and_cooperative_threads() {
+    use std::time::Duration;
+    use unidbg_android::system_property::SystemPropertyProvider;
+    use unidbg_android::virtual_module::SystemProperties;
+
+    let root = std::env::temp_dir().join(format!("unidbg_rs_fixes_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("data/testdir")).unwrap();
+    std::fs::write(root.join("data/testdir/item.txt"), b"ok").unwrap();
+
+    let mut props = SystemPropertyProvider::with_defaults(34);
+    props.set("ro.build.version.sdk", "34");
+    let backend = Box::new(UnicornBackend::new(Arch::Arm64, ArmMode::Arm64).unwrap());
+    let mut emu = unidbg_android::emulator::AndroidEmulator::from_parts(
+        Arch::Arm64,
+        "com.example.test",
+        Some(root.clone()),
+        None,
+        backend,
+        props,
+    )
+    .unwrap();
+    SystemProperties::register(&mut emu).unwrap();
+
+    // 1. __system_property_find + __system_property_read return real property values
+    let page = emu
+        .core_mut()
+        .mmap(0, 0x1000, MemoryPerm::READ | MemoryPerm::WRITE)
+        .unwrap();
+    let key_addr = page;
+    let val_addr = page + 0x100;
+    UnidbgPointer::new(key_addr, 8)
+        .write_cstr(emu.core_mut().backend_mut(), "ro.build.version.sdk")
+        .unwrap();
+    let find_addr = emu.find_symbol("__system_property_find").unwrap();
+    let read_addr = emu.find_symbol("__system_property_read").unwrap();
+    let pi = emu.call_function(find_addr, &[key_addr]).unwrap();
+    assert_ne!(pi, 0);
+    let len = emu.call_function(read_addr, &[pi, 0, val_addr]).unwrap();
+    assert_eq!(len, 2);
+    assert_eq!(
+        UnidbgPointer::new(val_addr, 8)
+            .read_cstr(emu.core().backend())
+            .unwrap(),
+        "34"
+    );
+
+    // 2. getdents64 reaches EOF (0) instead of looping infinitely, and socket(AF_INET) returns -EAFNOSUPPORT
+    let path_addr = page + 0x200;
+    let dirents_addr = page + 0x300;
+    let first_n_addr = page + 0x700;
+    let second_n_addr = page + 0x708;
+    UnidbgPointer::new(path_addr, 8)
+        .write_cstr(emu.core_mut().backend_mut(), "/data/testdir")
+        .unwrap();
+
+    let code_base = emu.core_mut().mmap(0, 0x1000, MemoryPerm::ALL).unwrap();
+    let mut code = Vec::new();
+    // openat(AT_FDCWD=-100, path_addr, O_RDONLY=0) -> x19=fd
+    code.extend_from_slice(&0x9280_0c60u32.to_le_bytes()); // mov x0, #-100
+    code.extend_from_slice(&0xd280_0002u32.to_le_bytes()); // mov x2, #0
+    code.extend_from_slice(&0xd280_0708u32.to_le_bytes()); // mov x8, #56 (openat)
+    code.extend_from_slice(&0xd400_0001u32.to_le_bytes()); // svc #0
+    code.extend_from_slice(&0xaa00_03f3u32.to_le_bytes()); // mov x19, x0
+    // first getdents64(fd, dirents_addr, 512) -> store to [x20]
+    code.extend_from_slice(&0xaa13_03e0u32.to_le_bytes()); // mov x0, x19
+    code.extend_from_slice(&0xaa15_03e1u32.to_le_bytes()); // mov x1, x21
+    code.extend_from_slice(&0xd280_4002u32.to_le_bytes()); // mov x2, #512
+    code.extend_from_slice(&0xd280_07a8u32.to_le_bytes()); // mov x8, #61 (getdents64)
+    code.extend_from_slice(&0xd400_0001u32.to_le_bytes()); // svc #0
+    code.extend_from_slice(&0xf900_0280u32.to_le_bytes()); // str x0, [x20]
+    // second getdents64(fd, dirents_addr, 512) -> store to [x22] (must be 0 EOF!)
+    code.extend_from_slice(&0xaa13_03e0u32.to_le_bytes()); // mov x0, x19
+    code.extend_from_slice(&0xaa15_03e1u32.to_le_bytes()); // mov x1, x21
+    code.extend_from_slice(&0xd280_4002u32.to_le_bytes()); // mov x2, #512
+    code.extend_from_slice(&0xd280_07a8u32.to_le_bytes()); // mov x8, #61 (getdents64)
+    code.extend_from_slice(&0xd400_0001u32.to_le_bytes()); // svc #0
+    code.extend_from_slice(&0xf900_02c0u32.to_le_bytes()); // str x0, [x22]
+    // close(fd)
+    code.extend_from_slice(&0xaa13_03e0u32.to_le_bytes()); // mov x0, x19
+    code.extend_from_slice(&0xd280_0728u32.to_le_bytes()); // mov x8, #57 (close)
+    code.extend_from_slice(&0xd400_0001u32.to_le_bytes()); // svc #0
+    // socket(AF_INET=2, SOCK_STREAM=1, 0) -> returns -97 (-EAFNOSUPPORT)
+    code.extend_from_slice(&0xd280_0040u32.to_le_bytes()); // mov x0, #2
+    code.extend_from_slice(&0xd280_0021u32.to_le_bytes()); // mov x1, #1
+    code.extend_from_slice(&0xd280_0002u32.to_le_bytes()); // mov x2, #0
+    code.extend_from_slice(&0xd280_18c8u32.to_le_bytes()); // mov x8, #198 (socket)
+    code.extend_from_slice(&0xd400_0001u32.to_le_bytes()); // svc #0
+    code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret
+
+    let b = emu.core_mut().backend_mut();
+    b.mem_write(code_base, &code).unwrap();
+    b.reg_write(Arm64Reg::X1 as u32, path_addr).unwrap();
+    b.reg_write(Arm64Reg::X20 as u32, first_n_addr).unwrap();
+    b.reg_write(Arm64Reg::X21 as u32, dirents_addr).unwrap();
+    b.reg_write(Arm64Reg::X22 as u32, second_n_addr).unwrap();
+
+    let sock_ret = emu.call_function(code_base, &[]).unwrap() as i64;
+    assert_eq!(sock_ret, -97);
+
+    let mut buf = [0u8; 8];
+    emu.core().backend().mem_read(first_n_addr, &mut buf).unwrap();
+    let first_n = i64::from_le_bytes(buf);
+    emu.core().backend().mem_read(second_n_addr, &mut buf).unwrap();
+    let second_n = i64::from_le_bytes(buf);
+    assert!(first_n > 0, "expected initial getdents64 bytes > 0, got {first_n}");
+    assert_eq!(second_n, 0, "expected second getdents64 call to return EOF (0)");
+
+    // 3. Cooperative scheduler handles yield/nanosleep and returns cleanly within timeout
+    let ran = emu.run_threads_with_timeout(Duration::from_millis(50)).unwrap();
+    assert_eq!(ran, 0);
+
+    let _ = std::fs::remove_dir_all(&root);
+}

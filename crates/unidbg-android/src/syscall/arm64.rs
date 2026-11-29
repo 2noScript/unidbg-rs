@@ -21,7 +21,9 @@ pub fn dispatch(
         24 => h.sys_dup(x0 as i32, Some(x1 as i32)),     // dup3
         25 => h.sys_fcntl(x0 as i32, x1 as i32, x2),     // fcntl
         29 => -25,                                       // ioctl (-ENOTTY)
-        34 | 35 | 38 => 0,                               // mkdirat / unlinkat / renameat
+        34 => h.sys_mkdirat(backend, x0 as i32, x1)?,    // mkdirat
+        35 => h.sys_unlinkat(backend, x0 as i32, x1, x2 as u32)?, // unlinkat
+        38 => 0,                                         // renameat
         43 => h.sys_statfs64(backend, x1)?,              // statfs64
         48 | 439 => 0,                                   // faccessat / faccessat2
         56 => h.sys_openat(backend, memory, x0 as i32, x1, x2 as u32)?, // openat
@@ -37,28 +39,18 @@ pub fn dispatch(
         80 => h.sys_fstat(backend, x0 as i32, x1)?,      // fstat
         93 | 94 => return Err(UnidbgError::StopEmulator(x0 as i64)), // exit / exit_group
         96 => h.tid as i64,                              // set_tid_address
-        98 => {                                          // futex
-            let op = x1 as u32 & 0x7f;
-            if op == 0 /* FUTEX_WAIT */ && *h.in_spawned_thread.borrow() {
-                return Err(UnidbgError::StopEmulator(0));
-            }
-            0
-        }
+        98 => h.sys_futex(backend, x0, x1 as u32, x2 as i32, x3)?, // futex
         99 => 0,                                         // set_robust_list
-        101 => {                                         // nanosleep
-            if *h.in_spawned_thread.borrow() {
-                return Err(UnidbgError::StopEmulator(0));
-            }
-            0
-        }
+        101 => h.sys_sleep(backend, x0, false)?,         // nanosleep
         113 => h.sys_clock_gettime(backend, x1)?,        // clock_gettime
+        115 => h.sys_sleep(backend, x2, (x1 & 1) != 0)?, // clock_nanosleep
         123 => {                                         // sched_getaffinity
             if x2 != 0 && x1 >= 8 {
                 backend.mem_write(x2, &0xffu64.to_le_bytes())?;
             }
             8
         }
-        124 => 0,                                        // sched_yield
+        124 => h.sys_sched_yield()?,                     // sched_yield
         131 => 0,                                        // tgkill
         132 => 0,                                        // sigaltstack
         134 => h.sys_rt_sigaction(backend, x0 as i32, x1, x2)?, // rt_sigaction
@@ -66,12 +58,13 @@ pub fn dispatch(
         143..=149 => 0,                                  // setregid / setgid / setreuid / setuid / setresuid / setresgid
         160 => h.sys_uname(backend, x0)?,                // uname
         163 | 261 => 0,                                  // getrlimit / prlimit64
-        167 => 0,                                        // prctl
+        167 => h.sys_prctl(x0 as i32, x1),               // prctl
         169 => h.sys_gettimeofday(backend, x0)?,         // gettimeofday
         172 => h.pid as i64,                             // getpid
         173 => h.pid as i64,                             // getppid
         174 | 175 | 176 | 177 => 1000,                   // getuid/geteuid/getgid/getegid
         178 => h.tid as i64,                             // gettid
+        198 => h.sys_socket(x0),                         // socket
         214 => h.sys_brk(backend, memory, x0)?,          // brk
         215 => h.sys_munmap(backend, memory, x0, x1 as usize)?, // munmap
         216 => h.sys_mremap(backend, memory, x0, x1 as usize, x2 as usize, x3, x4)?, // mremap
@@ -100,6 +93,7 @@ pub fn dispatch(
         222 => h.sys_mmap(backend, memory, x0, x1 as usize, x2, x3, x4 as i32, x5)?, // mmap
         226 => h.sys_mprotect(backend, memory, x0, x1 as usize, x2)?, // mprotect
         233 => 0,                                        // madvise
+        270 => h.sys_process_vm_readv(backend, x1, x2, x3, x4), // process_vm_readv
         278 => h.sys_getrandom(backend, x0, x1 as usize)?, // getrandom
         _ => {
             tracing::warn!(nr, x0, x1, x2, x3, "unhandled ARM64 syscall -> -ENOSYS");

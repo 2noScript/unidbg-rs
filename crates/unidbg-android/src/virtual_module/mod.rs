@@ -1,5 +1,6 @@
 use crate::emulator::AndroidEmulator;
 use unidbg_api::arm::backend::Backend;
+use unidbg_api::emulator::Emulator;
 use unidbg_api::error::Result;
 use unidbg_api::memory::MemoryManager;
 use unidbg_api::svc::{Svc, SvcResult};
@@ -77,15 +78,16 @@ pub struct SystemProperties;
 
 impl SystemProperties {
     pub fn register(emu: &mut AndroidEmulator) -> Result<()> {
-        let find_addr = emu
-            .core_mut()
-            .register_svc(Box::new(VirtualStubSvc("__system_property_find", 0)))?;
-        let read_addr = emu
-            .core_mut()
-            .register_svc(Box::new(VirtualStubSvc("__system_property_read", 0)))?;
-        let mut l = emu.loader().borrow_mut();
-        l.register_hook_symbol("__system_property_find", find_addr);
-        l.register_hook_symbol("__system_property_read", read_addr);
+        let arch = emu.core().arch();
+        let props = emu.sys_props().clone();
+        let loader_rc = emu.loader().clone();
+        let mut loader = loader_rc.borrow_mut();
+        crate::system_property::register_system_property_find_read(
+            emu.core_mut(),
+            &mut loader,
+            arch,
+            props,
+        )?;
         Ok(())
     }
 }

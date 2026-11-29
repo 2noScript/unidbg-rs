@@ -6,18 +6,32 @@ use crate::ld::{
 };
 use crate::module::LinuxModule;
 use crate::resolver::AndroidResolver;
-use crate::syscall::{AndroidSyscallHandler, ClonedThread};
-use crate::system_property::{SystemPropertyGetSvc, SystemPropertyProvider};
+use crate::syscall::{AndroidSyscallHandler, ClonedThread, TaskWait};
+use crate::system_property::{
+    register_system_property_find_read, SystemPropertyGetSvc, SystemPropertyProvider,
+};
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use unidbg_api::arm::backend::{Arm64Reg, ArmReg, Backend, MemoryPerm};
+use std::time::{Duration, Instant};
+use unidbg_api::arm::backend::{Arm64Reg, ArmReg, Backend, BackendContext, MemoryPerm};
 use unidbg_api::arm::{Arch, ArmMode};
 use unidbg_api::emulator::{Emulator, EmulatorCore, Family};
-use unidbg_api::error::Result;
+use unidbg_api::error::{Result, UnidbgError};
 use unidbg_api::pointer::UnidbgPointer;
 use unidbg_api::spi::LibraryFile;
+
+struct ManagedTask {
+    fn_addr: u64,
+    arg: u64,
+    ctid: u64,
+    tls: u64,
+    context: Option<Box<dyn BackendContext>>,
+    wait: Option<TaskWait>,
+    pending_x0: Option<u64>,
+    finished: bool,
+}
 
 /// High-level Android emulator (`AndroidEmulator` + `AndroidEmulatorBuilder`).
 pub struct AndroidEmulator {
@@ -25,10 +39,15 @@ pub struct AndroidEmulator {
     loader: Rc<RefCell<AndroidElfLoader>>,
     fs: Rc<RefCell<LinuxFileSystem>>,
     resolver: Option<AndroidResolver>,
+    sys_props: SystemPropertyProvider,
     lr_stop_addr: u64,
     initialized_modules: HashSet<String>,
     pending_threads: Rc<RefCell<Vec<ClonedThread>>>,
     in_spawned_thread: Rc<RefCell<bool>>,
+    pending_wait: Rc<RefCell<Option<TaskWait>>>,
+    futex_wakes: Rc<RefCell<HashMap<u64, u32>>>,
+    thread_deadline: Rc<RefCell<Option<Instant>>>,
+    managed_tasks: Vec<ManagedTask>,
 }
 
 impl AndroidEmulator {
@@ -57,12 +76,18 @@ impl AndroidEmulator {
         let fs = Rc::new(RefCell::new(LinuxFileSystem::new(root_dir, name.clone())));
         let pending_threads = Rc::new(RefCell::new(Vec::new()));
         let in_spawned_thread = Rc::new(RefCell::new(false));
-        let syscall_handler = AndroidSyscallHandler::with_thread_state(
+        let pending_wait = Rc::new(RefCell::new(None));
+        let futex_wakes = Rc::new(RefCell::new(HashMap::new()));
+        let thread_deadline = Rc::new(RefCell::new(None));
+        let syscall_handler = AndroidSyscallHandler::with_scheduler_state(
             arch,
             fs.clone(),
             core.pid(),
             pending_threads.clone(),
             in_spawned_thread.clone(),
+            pending_wait.clone(),
+            futex_wakes.clone(),
+            thread_deadline.clone(),
         );
         core.set_syscall_handler(Box::new(syscall_handler));
 
@@ -84,7 +109,12 @@ impl AndroidEmulator {
         let dlerror_addr = core.register_svc(Box::new(DlErrorSvc))?;
         let dlclose_addr = core.register_svc(Box::new(DlCloseSvc))?;
         let dl_iterate_phdr_addr = register_dl_iterate_phdr(&mut core, arch, loader.clone())?;
-        let prop_get_addr = core.register_svc(Box::new(SystemPropertyGetSvc::new(arch, sys_props)))?;
+        let prop_get_addr =
+            core.register_svc(Box::new(SystemPropertyGetSvc::new(arch, sys_props.clone())))?;
+        let (prop_find_addr, prop_read_addr) = {
+            let mut l = loader.borrow_mut();
+            register_system_property_find_read(&mut core, &mut l, arch, sys_props.clone())?
+        };
         let malloc_addr = core.register_svc(Box::new(MallocSvc(arch)))?;
         let calloc_addr = core.register_svc(Box::new(CallocSvc(arch)))?;
         let free_addr = core.register_svc(Box::new(FreeSvc))?;
@@ -99,6 +129,8 @@ impl AndroidEmulator {
             l.register_hook_symbol("dlclose", dlclose_addr);
             l.register_hook_symbol("dl_iterate_phdr", dl_iterate_phdr_addr);
             l.register_hook_symbol("__system_property_get", prop_get_addr);
+            l.register_hook_symbol("__system_property_find", prop_find_addr);
+            l.register_hook_symbol("__system_property_read", prop_read_addr);
             l.register_hook_symbol("malloc", malloc_addr);
             l.register_hook_symbol("calloc", calloc_addr);
             l.register_hook_symbol("free", free_addr);
@@ -207,10 +239,15 @@ impl AndroidEmulator {
             loader,
             fs,
             resolver,
+            sys_props,
             lr_stop_addr,
             initialized_modules: HashSet::new(),
             pending_threads,
             in_spawned_thread,
+            pending_wait,
+            futex_wakes,
+            thread_deadline,
+            managed_tasks: Vec::new(),
         })
     }
 
@@ -290,82 +327,213 @@ impl AndroidEmulator {
         Ok(())
     }
 
-    /// Run all queued threads spawned via `clone` (`pthread_create`).
+    /// Cooperatively run threads spawned via `clone` (`pthread_create`) up to 2 seconds.
     pub fn run_threads(&mut self) -> Result<usize> {
-        use unidbg_api::error::UnidbgError;
+        self.run_threads_with_timeout(Duration::from_secs(2))
+    }
+
+    /// Cooperatively run threads spawned via `clone` (`pthread_create`) until all finish or `timeout` elapses.
+    pub fn run_threads_with_timeout(&mut self, timeout: Duration) -> Result<usize> {
         let arch = self.core.arch();
+        let deadline = Instant::now() + timeout;
+        *self.thread_deadline.borrow_mut() = Some(deadline);
         let mut ran = 0usize;
-        loop {
-            let next = {
-                let mut q = self.pending_threads.borrow_mut();
-                if q.is_empty() {
-                    None
+        let mut cursor = 0usize;
+
+        let drain_spawned = |pending: &Rc<RefCell<Vec<ClonedThread>>>, tasks: &mut Vec<ManagedTask>| {
+            let new_threads: Vec<ClonedThread> = pending.borrow_mut().drain(..).collect();
+            for t in new_threads {
+                tasks.push(ManagedTask {
+                    fn_addr: t.fn_addr,
+                    arg: t.arg,
+                    ctid: t.ctid,
+                    tls: t.tls,
+                    context: None,
+                    wait: None,
+                    pending_x0: None,
+                    finished: false,
+                });
+            }
+        };
+
+        drain_spawned(&self.pending_threads, &mut self.managed_tasks);
+
+        let mut main_ctx = self.core.backend().context_alloc()?;
+        self.core.backend().context_save(main_ctx.as_mut())?;
+        let main_tls = match arch {
+            Arch::Arm64 => self.core.backend().reg_read(Arm64Reg::TpidrEl0 as u32)?,
+            Arch::Arm32 => self.core.backend().reg_read(ArmReg::C13C0_3 as u32)?,
+        };
+
+        let run_res: Result<()> = (|| {
+            loop {
+                drain_spawned(&self.pending_threads, &mut self.managed_tasks);
+
+                {
+                    let mut wakes = self.futex_wakes.borrow_mut();
+                    for (uaddr, mut count) in wakes.drain() {
+                        for task in &mut self.managed_tasks {
+                            if count == 0 {
+                                break;
+                            }
+                            if !task.finished {
+                                if let Some(TaskWait::Futex { uaddr: wu, .. }) = &task.wait {
+                                    if *wu == uaddr {
+                                        task.wait = None;
+                                        task.pending_x0 = Some(0);
+                                        count -= 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let now = Instant::now();
+                let mut earliest_wake: Option<Instant> = None;
+                for task in &mut self.managed_tasks {
+                    if task.finished {
+                        continue;
+                    }
+                    match &task.wait {
+                        Some(TaskWait::Futex { wake_at: Some(t), .. }) => {
+                            if now >= *t {
+                                task.wait = None;
+                                task.pending_x0 = Some((-110i64) as u64);
+                            } else {
+                                earliest_wake = Some(earliest_wake.map_or(*t, |e| e.min(*t)));
+                            }
+                        }
+                        Some(TaskWait::Sleep { wake_at, resume_x0 }) => {
+                            if now >= *wake_at {
+                                let rx0 = *resume_x0;
+                                task.wait = None;
+                                task.pending_x0 = rx0;
+                            } else {
+                                earliest_wake = Some(earliest_wake.map_or(*wake_at, |e| e.min(*wake_at)));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+
+                let len = self.managed_tasks.len();
+                let mut picked = None;
+                for offset in 0..len {
+                    let idx = (cursor + offset) % len;
+                    let t = &self.managed_tasks[idx];
+                    if !t.finished && t.wait.is_none() {
+                        picked = Some(idx);
+                        break;
+                    }
+                }
+
+                let Some(idx) = picked else {
+                    if let Some(next_t) = earliest_wake {
+                        let now = Instant::now();
+                        if now < deadline && next_t <= deadline {
+                            let sleep_dur = next_t
+                                .saturating_duration_since(now)
+                                .min(Duration::from_millis(10));
+                            if !sleep_dur.is_zero() {
+                                std::thread::sleep(sleep_dur);
+                            }
+                            continue;
+                        }
+                    }
+                    break;
+                };
+
+                cursor = (idx + 1) % len.max(1);
+                ran += 1;
+
+                let (fn_addr, arg, tls, ctid, prev_ctx, pending_x0) = {
+                    let t = &mut self.managed_tasks[idx];
+                    (t.fn_addr, t.arg, t.tls, t.ctid, t.context.take(), t.pending_x0.take())
+                };
+
+                let entry_pc = if let Some(ctx) = prev_ctx {
+                    let b = self.core.backend_mut();
+                    b.context_restore(ctx.as_ref())?;
+                    if let Some(x0) = pending_x0 {
+                        let ret_reg = match arch {
+                            Arch::Arm64 => Arm64Reg::X0 as u32,
+                            Arch::Arm32 => ArmReg::R0 as u32,
+                        };
+                        b.reg_write(ret_reg, x0)?;
+                    }
+                    let pc_reg = match arch {
+                        Arch::Arm64 => Arm64Reg::PC as u32,
+                        Arch::Arm32 => ArmReg::PC as u32,
+                    };
+                    b.reg_read(pc_reg)?
                 } else {
-                    Some(q.remove(0))
-                }
-            };
-            let Some(t) = next else { break };
-            ran += 1;
+                    let stack_base = self.core.mmap(0, 0x40000, MemoryPerm::READ | MemoryPerm::WRITE)?;
+                    let stack_top = (stack_base + 0x40000) & !0xf;
+                    match arch {
+                        Arch::Arm64 => {
+                            let eff_tls = if tls != 0 { tls } else { arg + 0xb0 };
+                            let b = self.core.backend_mut();
+                            b.reg_write(Arm64Reg::X0 as u32, arg)?;
+                            b.reg_write(Arm64Reg::SP as u32, stack_top)?;
+                            b.reg_write(Arm64Reg::TpidrEl0 as u32, eff_tls)?;
+                            b.reg_write(Arm64Reg::X30 as u32, self.lr_stop_addr)?;
+                        }
+                        Arch::Arm32 => {
+                            let eff_tls = if tls != 0 { tls } else { arg + 0x48 };
+                            let b = self.core.backend_mut();
+                            b.reg_write(ArmReg::R0 as u32, arg)?;
+                            b.reg_write(ArmReg::SP as u32, stack_top)?;
+                            b.reg_write(ArmReg::C13C0_3 as u32, eff_tls)?;
+                            b.reg_write(ArmReg::LR as u32, self.lr_stop_addr)?;
+                        }
+                    }
+                    fn_addr
+                };
 
-            let stack_base = self.core.mmap(0, 0x20000, MemoryPerm::READ | MemoryPerm::WRITE)?;
-            let stack_top = (stack_base + 0x20000) & !0xf;
+                *self.in_spawned_thread.borrow_mut() = true;
+                let res = self.core.emulate(entry_pc, self.lr_stop_addr);
+                *self.in_spawned_thread.borrow_mut() = false;
 
-            let (saved_sp, saved_tls) = match arch {
-                Arch::Arm64 => (
-                    self.core.backend().reg_read(Arm64Reg::SP as u32)?,
-                    self.core.backend().reg_read(Arm64Reg::TpidrEl0 as u32)?,
-                ),
-                Arch::Arm32 => (
-                    self.core.backend().reg_read(ArmReg::SP as u32)?,
-                    self.core.backend().reg_read(ArmReg::C13C0_3 as u32)?,
-                ),
-            };
+                if let Some(wait_req) = self.pending_wait.borrow_mut().take() {
+                    let b = self.core.backend();
+                    let mut ctx = b.context_alloc()?;
+                    b.context_save(ctx.as_mut())?;
+                    let t = &mut self.managed_tasks[idx];
+                    t.context = Some(ctx);
+                    t.wait = Some(wait_req);
+                } else {
+                    self.managed_tasks[idx].finished = true;
+                    if ctid != 0 {
+                        let _ = self.core.backend_mut().mem_write(ctid, &0u32.to_le_bytes());
+                    }
+                    match res {
+                        Ok(_) | Err(UnidbgError::StopEmulator(_)) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
 
-            *self.in_spawned_thread.borrow_mut() = true;
-            let res = match arch {
-                Arch::Arm64 => {
-                    let tls = if t.tls != 0 { t.tls } else { t.arg + 0xb0 };
-                    let b = self.core.backend_mut();
-                    b.reg_write(Arm64Reg::X0 as u32, t.arg)?;
-                    b.reg_write(Arm64Reg::SP as u32, stack_top)?;
-                    b.reg_write(Arm64Reg::TpidrEl0 as u32, tls)?;
-                    b.reg_write(Arm64Reg::X30 as u32, self.lr_stop_addr)?;
-                    self.core.emulate(t.fn_addr, self.lr_stop_addr)
-                }
-                Arch::Arm32 => {
-                    let tls = if t.tls != 0 { t.tls } else { t.arg + 0x48 };
-                    let b = self.core.backend_mut();
-                    b.reg_write(ArmReg::R0 as u32, t.arg)?;
-                    b.reg_write(ArmReg::SP as u32, stack_top)?;
-                    b.reg_write(ArmReg::C13C0_3 as u32, tls)?;
-                    b.reg_write(ArmReg::LR as u32, self.lr_stop_addr)?;
-                    self.core.emulate(t.fn_addr, self.lr_stop_addr)
-                }
-            };
-            *self.in_spawned_thread.borrow_mut() = false;
-
-            match arch {
-                Arch::Arm64 => {
-                    let b = self.core.backend_mut();
-                    b.reg_write(Arm64Reg::SP as u32, saved_sp)?;
-                    b.reg_write(Arm64Reg::TpidrEl0 as u32, saved_tls)?;
-                }
-                Arch::Arm32 => {
-                    let b = self.core.backend_mut();
-                    b.reg_write(ArmReg::SP as u32, saved_sp)?;
-                    b.reg_write(ArmReg::C13C0_3 as u32, saved_tls)?;
+                if Instant::now() >= deadline {
+                    break;
                 }
             }
+            Ok(())
+        })();
 
-            if t.ctid != 0 {
-                let _ = self.core.backend_mut().mem_write(t.ctid, &0u32.to_le_bytes());
+        let b = self.core.backend_mut();
+        let _ = b.context_restore(main_ctx.as_ref());
+        match arch {
+            Arch::Arm64 => {
+                let _ = b.reg_write(Arm64Reg::TpidrEl0 as u32, main_tls);
             }
-
-            match res {
-                Ok(_) | Err(UnidbgError::StopEmulator(_)) => {}
-                Err(e) => return Err(e),
+            Arch::Arm32 => {
+                let _ = b.reg_write(ArmReg::C13C0_3 as u32, main_tls);
             }
         }
+        *self.thread_deadline.borrow_mut() = None;
+        self.managed_tasks.retain(|t| !t.finished);
+
+        run_res?;
         Ok(ran)
     }
 
@@ -528,6 +696,10 @@ impl AndroidEmulator {
 
     pub fn loader(&self) -> &Rc<RefCell<AndroidElfLoader>> {
         &self.loader
+    }
+
+    pub fn sys_props(&self) -> &SystemPropertyProvider {
+        &self.sys_props
     }
 }
 
