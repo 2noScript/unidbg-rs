@@ -509,7 +509,9 @@ impl AndroidEmulator {
                     }
                     match res {
                         Ok(_) | Err(UnidbgError::StopEmulator(_)) => {}
-                        Err(e) => return Err(e),
+                        Err(e) => {
+                            tracing::warn!(err = %e, "spawned thread exited with error");
+                        }
                     }
                 }
 

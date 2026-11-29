@@ -907,9 +907,27 @@ impl AndroidSyscallHandler {
 
 impl SyscallHandler for AndroidSyscallHandler {
     fn handle(&mut self, backend: &mut dyn Backend, memory: &mut MemoryManager) -> Result<()> {
-        match self.arch {
-            Arch::Arm64 => arm64::dispatch(self, backend, memory)?,
-            Arch::Arm32 => arm32::dispatch(self, backend, memory)?,
+        let dispatch_res = match self.arch {
+            Arch::Arm64 => arm64::dispatch(self, backend, memory),
+            Arch::Arm32 => arm32::dispatch(self, backend, memory),
+        };
+        match dispatch_res {
+            Ok(()) => {}
+            Err(UnidbgError::Io(ref e)) => {
+                let errno: i64 = match e.kind() {
+                    std::io::ErrorKind::NotFound => -2,          // -ENOENT
+                    std::io::ErrorKind::PermissionDenied => -13, // -EACCES
+                    std::io::ErrorKind::AlreadyExists => -17,    // -EEXIST
+                    std::io::ErrorKind::InvalidInput => -22,     // -EINVAL
+                    _ => return dispatch_res,
+                };
+                let ret_reg = match self.arch {
+                    Arch::Arm64 => Arm64Reg::X0 as u32,
+                    Arch::Arm32 => ArmReg::R0 as u32,
+                };
+                backend.reg_write(ret_reg, errno as u64)?;
+            }
+            Err(e) => return Err(e),
         }
         if *self.in_spawned_thread.borrow() {
             if let Some(d) = *self.thread_deadline.borrow() {

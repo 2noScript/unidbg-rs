@@ -5,6 +5,13 @@ All notable changes to `unidbg-rs` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.4] - 2026-11-29
+
+### Fixed
+- **Syscall `io::Error` -> `-errno` Translation & Thread Resilience (`unidbg-android`)**:
+  - Mapped host `std::io::ErrorKind` (`NotFound` -> `-ENOENT`, `PermissionDenied` -> `-EACCES`, `AlreadyExists` -> `-EEXIST`, `InvalidInput` -> `-EINVAL`) in `AndroidSyscallHandler::handle` into guest return registers instead of propagating emulator errors.
+  - Logged individual spawned thread faults in `AndroidEmulator::run_threads_with_timeout` instead of aborting sibling worker threads.
+
 ## [0.1.3] - 2026-11-29
 
 ### Fixed

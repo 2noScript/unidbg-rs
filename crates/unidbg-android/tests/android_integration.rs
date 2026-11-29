@@ -741,7 +741,25 @@ fn real_arm64_system_property_find_read_getdents_eof_and_cooperative_threads() {
     assert!(first_n > 0, "expected initial getdents64 bytes > 0, got {first_n}");
     assert_eq!(second_n, 0, "expected second getdents64 call to return EOF (0)");
 
-    // 3. Cooperative scheduler handles yield/nanosleep and returns cleanly within timeout
+    // 3. openat(O_CREAT) in missing parent directory returns -ENOENT (-2) rather than Io error
+    let missing_path_addr = page + 0x280;
+    UnidbgPointer::new(missing_path_addr, 8)
+        .write_cstr(emu.core_mut().backend_mut(), "/system/missing_dir/file.txt")
+        .unwrap();
+    let mut enoent_code = Vec::new();
+    enoent_code.extend_from_slice(&0x9280_0c60u32.to_le_bytes()); // mov x0, #-100
+    enoent_code.extend_from_slice(&0xd280_0842u32.to_le_bytes()); // mov x2, #0x42 (O_CREAT | O_RDWR = 0o102)
+    enoent_code.extend_from_slice(&0xd280_0708u32.to_le_bytes()); // mov x8, #56 (openat)
+    enoent_code.extend_from_slice(&0xd400_0001u32.to_le_bytes()); // svc #0
+    enoent_code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret
+    let enoent_base = emu.core_mut().mmap(0, 0x1000, MemoryPerm::ALL).unwrap();
+    let b = emu.core_mut().backend_mut();
+    b.mem_write(enoent_base, &enoent_code).unwrap();
+    b.reg_write(Arm64Reg::X1 as u32, missing_path_addr).unwrap();
+    let open_ret = emu.call_function(enoent_base, &[]).unwrap() as i64;
+    assert_eq!(open_ret, -2);
+
+    // 4. Cooperative scheduler handles yield/nanosleep and returns cleanly within timeout
     let ran = emu.run_threads_with_timeout(Duration::from_millis(50)).unwrap();
     assert_eq!(ran, 0);
 
