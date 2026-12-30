@@ -63,7 +63,7 @@ impl SyscallHandler for DarwinSyscallHandler {
                     24 | 25 => 501,                                        // getuid / geteuid (mobile)
                     73 => Self::sys_munmap(memory, backend, x0, x1 as usize)?, // munmap
                     74 => Self::sys_mprotect(memory, backend, x0, x1 as usize, x2)?, // mprotect
-                    -26 | -27 | -28 | -29 => 1,                            // mach_reply_port / thread_self / task_self / host_self
+                    -29..=-26 => 1,                            // mach_reply_port / thread_self / task_self / host_self
                     _ => {
                         tracing::debug!(nr, "unhandled Darwin ARM64 syscall -> 0");
                         0
@@ -82,7 +82,7 @@ impl SyscallHandler for DarwinSyscallHandler {
                     24 | 25 => 501,
                     73 => Self::sys_munmap(memory, backend, r0, r1 as usize)?,
                     74 => Self::sys_mprotect(memory, backend, r0, r1 as usize, r2)?,
-                    -26 | -27 | -28 | -29 => 1,
+                    -29..=-26 => 1,
                     _ => 0,
                 };
                 backend.reg_write(ArmReg::R0 as u32, ret as u64)?;

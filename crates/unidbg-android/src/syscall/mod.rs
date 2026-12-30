@@ -181,6 +181,7 @@ impl AndroidSyscallHandler {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn with_scheduler_state(
         arch: Arch,
         fs: Rc<RefCell<LinuxFileSystem>>,
@@ -404,6 +405,7 @@ impl AndroidSyscallHandler {
         Ok(0)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn sys_mmap(
         &mut self,
         backend: &mut dyn Backend,
@@ -492,6 +494,7 @@ impl AndroidSyscallHandler {
         Ok(0)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn sys_mremap(
         &mut self,
         backend: &mut dyn Backend,
@@ -678,7 +681,7 @@ impl AndroidSyscallHandler {
         buf[0..4].copy_from_slice(&0xef53u32.to_le_bytes());
         if self.arch == Arch::Arm64 {
             buf[8..16].copy_from_slice(&4096u64.to_le_bytes());
-            buf[16..24].copy_from_slice(&1024_000u64.to_le_bytes());
+            buf[16..24].copy_from_slice(&1_024_000_u64.to_le_bytes());
             buf[24..32].copy_from_slice(&512_000u64.to_le_bytes());
             buf[32..40].copy_from_slice(&512_000u64.to_le_bytes());
         } else {
@@ -895,7 +898,7 @@ impl AndroidSyscallHandler {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default();
         if self.arch == Arch::Arm64 {
-            backend.mem_write(tp_addr, &(now.as_secs() as u64).to_le_bytes())?;
+            backend.mem_write(tp_addr, &now.as_secs().to_le_bytes())?;
             backend.mem_write(tp_addr + 8, &(now.subsec_nanos() as u64).to_le_bytes())?;
         } else {
             backend.mem_write(tp_addr, &(now.as_secs() as u32).to_le_bytes())?;
@@ -910,7 +913,7 @@ impl AndroidSyscallHandler {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default();
             if self.arch == Arch::Arm64 {
-                backend.mem_write(tv_addr, &(now.as_secs() as u64).to_le_bytes())?;
+                backend.mem_write(tv_addr, &now.as_secs().to_le_bytes())?;
                 backend.mem_write(tv_addr + 8, &(now.subsec_micros() as u64).to_le_bytes())?;
             } else {
                 backend.mem_write(tv_addr, &(now.as_secs() as u32).to_le_bytes())?;
@@ -973,7 +976,7 @@ impl AndroidSyscallHandler {
         if stat_addr == 0 {
             return Ok(());
         }
-        let blocks = (st_size + 511) / 512;
+        let blocks = st_size.div_ceil(512);
         if self.arch == Arch::Arm64 {
             let mut buf = [0u8; 128];
             buf[0x00..0x08].copy_from_slice(&1u64.to_le_bytes()); // st_dev
@@ -1166,7 +1169,7 @@ impl AndroidSyscallHandler {
             }
             let mut wake_at = None;
             if let Some((sec, nsec)) = self.read_timespec(backend, timeout_addr) {
-                if sec < 0 || nsec < 0 || nsec >= 1_000_000_000 {
+                if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
                     return Ok(-22); // -EINVAL
                 }
                 if op == 0 && sec == 0 && nsec < 1_000_000 {
@@ -1289,6 +1292,7 @@ impl AndroidSyscallHandler {
         Ok(0)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_forked_child(
         &mut self,
         backend: &dyn Backend,
@@ -1369,7 +1373,7 @@ impl AndroidSyscallHandler {
         };
         if let Some((pid, code)) = reaped {
             if wstatus_addr != 0 {
-                let wstatus = ((code & 0xff) << 8) as i32;
+                let wstatus = (code & 0xff) << 8;
                 backend.mem_write(wstatus_addr, &wstatus.to_le_bytes())?;
             }
             return Ok(pid as i64);
@@ -1516,7 +1520,7 @@ mod tests {
         let mut h = AndroidSyscallHandler::new(Arch::Arm64, fs.clone(), 1234);
         let path_addr = memory.mmap(&mut backend, 0, 0x1000, MemoryPerm::READ | MemoryPerm::WRITE).unwrap();
         backend.mem_write(path_addr, b"/ro.dex\0").unwrap();
-        assert_eq!(h.sys_openat(&backend, &memory, AT_FDCWD, path_addr, 0).unwrap() >= 3, true);
+        assert!(h.sys_openat(&backend, &memory, AT_FDCWD, path_addr, 0).unwrap() >= 3);
         assert_eq!(h.sys_openat(&backend, &memory, AT_FDCWD, path_addr, 1 /* O_WRONLY */).unwrap(), -13);
         assert_eq!(h.sys_faccessat(&backend, AT_FDCWD, path_addr, 4 /* R_OK */).unwrap(), 0);
         assert_eq!(h.sys_faccessat(&backend, AT_FDCWD, path_addr, 2 /* W_OK */).unwrap(), -13);
@@ -1525,6 +1529,7 @@ mod tests {
         assert_eq!(h.sys_faccessat(&backend, AT_FDCWD, path_addr, 0 /* F_OK */).unwrap(), -2);
 
         let mut rw_perms = std::fs::metadata(&ro_file).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
         rw_perms.set_readonly(false);
         let _ = std::fs::set_permissions(&ro_file, rw_perms);
         let _ = std::fs::remove_dir_all(&tmp);

@@ -19,12 +19,12 @@ pub enum WatchKind {
 
 impl WatchKind {
     pub fn matches_access(self, access: MemAccessType) -> bool {
-        match (self, access) {
-            (WatchKind::Read, MemAccessType::Read) => true,
-            (WatchKind::Write, MemAccessType::Write) => true,
-            (WatchKind::ReadWrite, MemAccessType::Read | MemAccessType::Write) => true,
-            _ => false,
-        }
+        matches!(
+            (self, access),
+            (WatchKind::Read, MemAccessType::Read)
+                | (WatchKind::Write, MemAccessType::Write)
+                | (WatchKind::ReadWrite, MemAccessType::Read | MemAccessType::Write)
+        )
     }
 }
 

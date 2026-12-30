@@ -341,11 +341,7 @@ impl ArtRuntime {
             .ok_or_else(|| UnidbgError::Jni(format!("native JNI symbol {sym_short} not found")))?;
 
         let is_static = (method.access_flags & ACC_STATIC) != 0;
-        let cls_or_obj = if is_static {
-            vm.resolve_class(owner_desc.trim_start_matches('L').trim_end_matches(';'))
-        } else {
-            vm.resolve_class(owner_desc.trim_start_matches('L').trim_end_matches(';'))
-        };
+        let cls_or_obj = vm.resolve_class(owner_desc.trim_start_matches('L').trim_end_matches(';'));
         let param_start = if is_static { 0 } else { 1 };
         let mut call_args = vec![vm.jni_env_ptr(), cls_or_obj as u64];
         for (idx, ptype) in method.params.iter().enumerate() {

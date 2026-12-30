@@ -191,7 +191,7 @@ impl Svc for DlAddrSvc {
                     let raw = saddr & !1;
                     if raw <= addr {
                         let dist = addr - raw;
-                        if best.as_ref().map_or(true, |(_, baddr)| addr - (*baddr & !1) > dist) {
+                        if best.as_ref().is_none_or(|(_, baddr)| addr - (*baddr & !1) > dist) {
                             best = Some((sname.clone(), saddr));
                         }
                     }

@@ -64,7 +64,7 @@ pub fn dispatch(
         169 => h.sys_gettimeofday(backend, x0)?,         // gettimeofday
         172 => h.pid.get() as i64,                       // getpid
         173 => h.ppid.get() as i64,                      // getppid
-        174 | 175 | 176 | 177 => 1000,                   // getuid/geteuid/getgid/getegid
+        174..=177 => 1000,                   // getuid/geteuid/getgid/getegid
         178 => h.tid as i64,                             // gettid
         198 => h.sys_socket(x0),                         // socket
         214 => h.sys_brk(backend, memory, x0)?,          // brk
@@ -75,7 +75,6 @@ pub fn dispatch(
             const CLONE_VFORK: u64 = 0x0000_4000;
             const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
             const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
-            const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
             let x6 = backend.reg_read(Arm64Reg::X6 as u32)?;
             if (x0 & CLONE_VM) == 0 || (x0 & CLONE_VFORK) != 0 {
                 let is_vfork = (x0 & CLONE_VFORK) != 0;
@@ -90,7 +89,7 @@ pub fn dispatch(
                 if (x0 & CLONE_PARENT_SETTID) != 0 && x2 != 0 {
                     backend.mem_write(x2, &new_tid.to_le_bytes())?;
                 }
-                if ((x0 & CLONE_CHILD_SETTID) != 0 || x4 != 0) && x4 != 0 {
+                if x4 != 0 {
                     backend.mem_write(x4, &new_tid.to_le_bytes())?;
                 }
                 if x5 != 0 {

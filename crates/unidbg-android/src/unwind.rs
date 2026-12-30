@@ -34,7 +34,7 @@ impl<'a> AndroidUnwinder<'a> {
                         let raw_addr = sym_addr & !1;
                         if raw_addr <= frame.pc {
                             let dist = frame.pc - raw_addr;
-                            if best.map_or(true, |(_, d)| dist < d) {
+                            if best.is_none_or(|(_, d)| dist < d) {
                                 best = Some((sym_name.as_str(), dist));
                             }
                         }

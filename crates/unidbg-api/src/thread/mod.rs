@@ -76,7 +76,7 @@ impl UniThreadDispatcher {
             match task.status {
                 TaskStatus::Finished => continue,
                 TaskStatus::Waiting => {
-                    let ready = task.waiter.as_mut().map_or(true, |w| w.can_wakeup());
+                    let ready = task.waiter.as_mut().is_none_or(|w| w.can_wakeup());
                     if ready {
                         task.status = TaskStatus::Runnable;
                         task.waiter = None;

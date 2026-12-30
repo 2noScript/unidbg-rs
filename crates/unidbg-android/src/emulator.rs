@@ -693,7 +693,7 @@ impl AndroidEmulator {
         // Compute total words to push so final SP is 16-byte aligned:
         // 1 (argc) + argv_ptrs.len() + 1 (NULL) + 1 (envp NULL) + auxv.len() * 2
         let word_count = 1 + argv_ptrs.len() + 1 + 1 + auxv.len() * 2;
-        if (word_count * ptr_sz) % 16 != 0 {
+        if !(word_count * ptr_sz).is_multiple_of(16) {
             sp -= ptr_sz as u64;
         }
 
@@ -972,7 +972,7 @@ impl AndroidEmulator {
                         let exit_code = self.run_forked_child_to_completion(child)?;
                         self.child_statuses.borrow_mut().remove(&cpid);
                         if wstatus_addr != 0 {
-                            let wstatus = ((exit_code & 0xff) << 8) as i32;
+                            let wstatus = (exit_code & 0xff) << 8;
                             self.core.backend_mut().mem_write(wstatus_addr, &wstatus.to_le_bytes())?;
                         }
                         let ret_reg = match arch {

@@ -29,6 +29,9 @@ const R_ARM_TLS_DTPMOD32: u32 = 17;
 const R_ARM_TLS_DTPOFF32: u32 = 18;
 const R_ARM_TLS_TPOFF32: u32 = 19;
 
+pub type IreLocs = Vec<(u64, u64)>;
+pub type PendingIfuncSlots = Vec<(u64, u64, i64)>;
+
 /// ELF file backed by a host filesystem path.
 pub struct ElfLibraryFile {
     path: PathBuf,
@@ -140,7 +143,7 @@ impl AndroidElfLoader {
         }
     }
 
-    pub fn take_pending_ifunc_work(&mut self) -> (Vec<(u64, u64)>, Vec<(u64, u64, i64)>) {
+    pub fn take_pending_ifunc_work(&mut self) -> (IreLocs, PendingIfuncSlots) {
         let mut irels = Vec::new();
         for m in &self.modules {
             irels.extend(m.irelative_relocs.iter().copied());
@@ -544,7 +547,7 @@ impl AndroidElfLoader {
         module_name: &str,
         cur_tls_seg: Option<u32>,
         backend: &mut dyn Backend,
-    ) -> Result<(HashMap<String, u64>, Vec<(u64, u64)>)> {
+    ) -> Result<(HashMap<String, u64>, IreLocs)> {
         let mut plt_got = HashMap::new();
         let mut irelative_relocs = Vec::new();
         let all_relocs = elf
