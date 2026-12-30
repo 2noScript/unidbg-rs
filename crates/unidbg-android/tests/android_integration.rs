@@ -455,14 +455,14 @@ fn real_arm32_tt_encrypt() {
 }
 
 #[test]
-fn real_arm32_busybox_echo() {
+fn real_arm64_busybox_echo() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
     let res_dir = android_resources_dir();
     let busybox = root.join("unidbg/unidbg-android/src/test/resources/example_binaries/busybox");
-    let backend = Box::new(UnicornBackend::new(Arch::Arm32, ArmMode::Arm32).unwrap());
+    let backend = Box::new(UnicornBackend::new(Arch::Arm64, ArmMode::Arm64).unwrap());
 
-    let mut emu = AndroidEmulatorBuilder::for_32_bit()
-        .resolver(AndroidResolver::new(19, Arch::Arm32, res_dir))
+    let mut emu = AndroidEmulatorBuilder::for_64_bit()
+        .resolver(AndroidResolver::new(36, Arch::Arm64, res_dir))
         .build(backend)
         .unwrap();
     let module = emu.load_library(busybox, true).unwrap();
@@ -471,6 +471,26 @@ fn real_arm32_busybox_echo() {
     let err_out = emu.fs().borrow().stderr.as_string();
     assert_eq!(code, 0, "busybox exit={code}, stdout={out:?}, stderr={err_out:?}");
     assert_eq!(out, "hello-from-busybox\n");
+}
+
+#[test]
+fn real_android_app_auto_detects_sdk36_and_executes() {
+    use unidbg_android::app::AndroidApp;
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+    let res_dir = android_resources_dir();
+    let busybox = root.join("unidbg/unidbg-android/src/test/resources/example_binaries/busybox");
+
+    let mut app = AndroidApp::builder(&busybox)
+        .res_dir(&res_dir)
+        .build(|arch, mode| Ok(Box::new(UnicornBackend::new(arch, mode)?)))
+        .unwrap();
+
+    assert_eq!(app.arch(), Arch::Arm64);
+    assert_eq!(app.sdk(), 36);
+    let code = app.run_main(&["echo", "hello-from-android-app"]).unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(app.emulator().fs().borrow().stdout.as_string(), "hello-from-android-app\n");
 }
 
 #[test]
@@ -764,4 +784,205 @@ fn real_arm64_system_property_find_read_getdents_eof_and_cooperative_threads() {
     assert_eq!(ran, 0);
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn phase3_hardware_breakpoints_watchpoints_and_ptrace() {
+    use unidbg_api::arm::backend::MemAccessType;
+    use unidbg_api::debugger::{DebugRegisters, WatchKind};
+
+    let res_dir = android_resources_dir();
+    let backend = Box::new(UnicornBackend::new(Arch::Arm64, ArmMode::Arm64).unwrap());
+    let mut emu = AndroidEmulatorBuilder::for_64_bit()
+        .resolver(AndroidResolver::new(23, Arch::Arm64, res_dir))
+        .build(backend)
+        .unwrap();
+
+    let code_base = emu.core_mut().mmap(0, 0x1000, MemoryPerm::ALL).unwrap();
+    let data_buf = emu.core_mut().mmap(0, 0x1000, MemoryPerm::READ | MemoryPerm::WRITE).unwrap();
+    let mut code = Vec::new();
+    code.extend_from_slice(&0xd280_0020u32.to_le_bytes()); // mov x0, #1
+    code.extend_from_slice(&0xb900_0040u32.to_le_bytes()); // str w0, [x2]
+    code.extend_from_slice(&0x9100_a400u32.to_le_bytes()); // add x0, x0, #41
+    code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret
+    emu.core_mut().backend_mut().mem_write(code_base, &code).unwrap();
+
+    // 1. Hardware breakpoint stops at `add x0, x0, #41` after `str w0, [x2]`
+    emu.core_mut().add_hw_breakpoint(code_base + 8).unwrap();
+    let err = emu.call_function(code_base, &[0, 0, data_buf]).unwrap_err();
+    assert!(matches!(err, UnidbgError::HardwareBreakpoint(a) if a == code_base + 8), "got {err:?}");
+    let mut w = [0u8; 4];
+    emu.core().backend().mem_read(data_buf, &mut w).unwrap();
+    assert_eq!(u32::from_le_bytes(w), 1);
+
+    // 2. Remove breakpoint & set write watchpoint on `data_buf`
+    emu.core_mut().remove_hw_breakpoint(code_base + 8).unwrap();
+    emu.core_mut().add_watchpoint(data_buf, 4, WatchKind::Write).unwrap();
+    emu.core_mut().backend_mut().mem_write(data_buf, &0u32.to_le_bytes()).unwrap();
+    let wp_err = emu.call_function(code_base, &[0, 0, data_buf]).unwrap_err();
+    assert!(
+        matches!(
+            wp_err,
+            UnidbgError::HardwareWatchpoint {
+                addr,
+                access: MemAccessType::Write,
+                ..
+            } if addr == data_buf
+        ),
+        "got {wp_err:?}"
+    );
+
+    // 3. Remove watchpoint -> execution finishes returning 42
+    emu.core_mut().remove_watchpoint(data_buf).unwrap();
+    assert_eq!(emu.call_function(code_base, &[0, 0, data_buf]).unwrap(), 42);
+
+    // 4. Test guest syscall ptrace(PTRACE_SETREGSET / PTRACE_GETREGSET, NT_ARM_HW_BREAK)
+    let mut regs = DebugRegisters::default();
+    regs.enable_breakpoint(code_base + 8);
+    let raw = regs.to_user_hwdebug_state(false);
+    let io_page = emu.core_mut().mmap(0, 0x1000, MemoryPerm::READ | MemoryPerm::WRITE).unwrap();
+    let iov_addr = io_page;
+    let buf_addr = io_page + 64;
+    let b = emu.core_mut().backend_mut();
+    b.mem_write(buf_addr, &raw).unwrap();
+    b.mem_write(iov_addr, &buf_addr.to_le_bytes()).unwrap();
+    b.mem_write(iov_addr + 8, &(raw.len() as u64).to_le_bytes()).unwrap();
+
+    // ptrace(PTRACE_SETREGSET=0x4205, 1000, NT_ARM_HW_BREAK=0x402, iov_addr)
+    let pt_code = emu.core_mut().mmap(0, 0x1000, MemoryPerm::ALL).unwrap();
+    let mut pt_insns = Vec::new();
+    pt_insns.extend_from_slice(&0xd280_0ea8u32.to_le_bytes()); // mov x8, #117 (ptrace)
+    pt_insns.extend_from_slice(&0xd400_0001u32.to_le_bytes()); // svc #0
+    pt_insns.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret
+    emu.core_mut().backend_mut().mem_write(pt_code, &pt_insns).unwrap();
+    assert_eq!(emu.call_function(pt_code, &[0x4205, 1000, 0x402, iov_addr]).unwrap(), 0);
+    assert!(emu.core().debug_registers().breaks_at(code_base + 8));
+}
+
+#[test]
+fn phase3_map_shared_file_mmap_and_msync() {
+    let root = std::env::temp_dir().join(format!("unidbg_rs_map_shared_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let shared_file = root.join("shared.bin");
+    std::fs::write(&shared_file, b"INIT_DATA_123456").unwrap();
+
+    let res_dir = android_resources_dir();
+    let backend = Box::new(UnicornBackend::new(Arch::Arm64, ArmMode::Arm64).unwrap());
+    let mut emu = AndroidEmulatorBuilder::for_64_bit()
+        .root_dir(&root)
+        .resolver(AndroidResolver::new(23, Arch::Arm64, res_dir))
+        .build(backend)
+        .unwrap();
+
+    let page = emu.core_mut().mmap(0, 0x1000, MemoryPerm::READ | MemoryPerm::WRITE).unwrap();
+    let code = emu.core_mut().mmap(0, 0x1000, MemoryPerm::ALL).unwrap();
+    let path_addr = page;
+    UnidbgPointer::new(path_addr, 8)
+        .write_cstr(emu.core_mut().backend_mut(), "/shared.bin")
+        .unwrap();
+
+    // Generic SVC wrapper: syscall_fn(nr, x0, x1, x2, x3, x4, x5) -> invokes svc #0 via x8=arg0, shifting args
+    // Simpler: invoke x8=x6 wrapper: pass (x0,x1,x2,x3,x4,x5,nr) -> mov x8, x6; svc #0; ret
+    let mut svc_insns = Vec::new();
+    svc_insns.extend_from_slice(&0xaa06_03e8u32.to_le_bytes()); // mov x8, x6
+    svc_insns.extend_from_slice(&0xd400_0001u32.to_le_bytes()); // svc #0
+    svc_insns.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret
+    emu.core_mut().backend_mut().mem_write(code, &svc_insns).unwrap();
+
+    // openat(AT_FDCWD=-100, "/shared.bin", O_RDWR=2, 0)
+    let fd = emu.call_function(code, &[(-100i64) as u64, path_addr, 2, 0, 0, 0, 56]).unwrap() as i64;
+    assert!(fd >= 3, "openat failed: {fd}");
+
+    // mmap(0, 4096, PROT_READ|PROT_WRITE=3, MAP_SHARED=1, fd, 0)
+    let mapped = emu.call_function(code, &[0, 4096, 3, 1, fd as u64, 0, 222]).unwrap();
+    let mut initial = [0u8; 9];
+    emu.core().backend().mem_read(mapped, &mut initial).unwrap();
+    assert_eq!(&initial, b"INIT_DATA");
+
+    // Mutate memory and flush via msync(mapped, 4096, MS_SYNC=4) -> immediate disk sync
+    emu.core_mut().backend_mut().mem_write(mapped, b"SYNC").unwrap();
+    assert_eq!(emu.call_function(code, &[mapped, 4096, 4, 0, 0, 0, 227]).unwrap(), 0);
+    assert_eq!(&std::fs::read(&shared_file).unwrap()[..9], b"SYNC_DATA");
+
+    // Mutate memory again and munmap -> unmap flushes back to disk
+    emu.core_mut().backend_mut().mem_write(mapped, b"UNMP").unwrap();
+    assert_eq!(emu.call_function(code, &[mapped, 4096, 0, 0, 0, 0, 215]).unwrap(), 0);
+    assert_eq!(&std::fs::read(&shared_file).unwrap()[..9], b"UNMP_DATA");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn phase3_fork_wait4_and_shared_memory_isolation() {
+    let res_dir = android_resources_dir();
+    let backend = Box::new(UnicornBackend::new(Arch::Arm64, ArmMode::Arm64).unwrap());
+    let mut emu = AndroidEmulatorBuilder::for_64_bit()
+        .resolver(AndroidResolver::new(23, Arch::Arm64, res_dir))
+        .build(backend)
+        .unwrap();
+
+    let svc_wrap = emu.core_mut().mmap(0, 0x1000, MemoryPerm::ALL).unwrap();
+    let mut svc_insns = Vec::new();
+    svc_insns.extend_from_slice(&0xaa06_03e8u32.to_le_bytes()); // mov x8, x6
+    svc_insns.extend_from_slice(&0xd400_0001u32.to_le_bytes()); // svc #0
+    svc_insns.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret
+    emu.core_mut().backend_mut().mem_write(svc_wrap, &svc_insns).unwrap();
+
+    // Anonymous MAP_SHARED page via mmap syscall & private page via mmap
+    let shared_addr = emu
+        .call_function(svc_wrap, &[0, 4096, 3, 0x21 /* MAP_SHARED|MAP_ANON */, u64::MAX, 0, 222])
+        .unwrap();
+    let priv_addr = emu
+        .call_function(svc_wrap, &[0, 4096, 3, 0x22 /* MAP_PRIVATE|MAP_ANON */, u64::MAX, 0, 222])
+        .unwrap();
+    let status_addr = priv_addr + 64;
+
+    emu.core_mut().backend_mut().mem_write(shared_addr, &11u32.to_le_bytes()).unwrap();
+    emu.core_mut().backend_mut().mem_write(priv_addr, &11u32.to_le_bytes()).unwrap();
+
+    let code_base = emu.core_mut().mmap(0, 0x1000, MemoryPerm::ALL).unwrap();
+    let mut code = Vec::new();
+    // clone(SIGCHLD=17, 0, 0, 0, 0)
+    code.extend_from_slice(&0xd280_0220u32.to_le_bytes()); // mov x0, #17
+    code.extend_from_slice(&0xd280_0001u32.to_le_bytes()); // mov x1, #0
+    code.extend_from_slice(&0xd280_0002u32.to_le_bytes()); // mov x2, #0
+    code.extend_from_slice(&0xd280_0003u32.to_le_bytes()); // mov x3, #0
+    code.extend_from_slice(&0xd280_0004u32.to_le_bytes()); // mov x4, #0
+    code.extend_from_slice(&0xd280_1b88u32.to_le_bytes()); // mov x8, #220 (clone)
+    code.extend_from_slice(&0xd400_0001u32.to_le_bytes()); // svc #0
+    code.extend_from_slice(&0xb500_00e0u32.to_le_bytes()); // cbnz x0, +28 (parent)
+    // child:
+    code.extend_from_slice(&0x5280_0c69u32.to_le_bytes()); // mov w9, #99
+    code.extend_from_slice(&0xb900_0289u32.to_le_bytes()); // str w9, [x20] (shared)
+    code.extend_from_slice(&0xb900_02a9u32.to_le_bytes()); // str w9, [x21] (private)
+    code.extend_from_slice(&0xd280_0540u32.to_le_bytes()); // mov x0, #42
+    code.extend_from_slice(&0xd280_0bc8u32.to_le_bytes()); // mov x8, #94 (exit_group)
+    code.extend_from_slice(&0xd400_0001u32.to_le_bytes()); // svc #0
+    // parent:
+    code.extend_from_slice(&0xaa16_03e1u32.to_le_bytes()); // mov x1, x22 (&status)
+    code.extend_from_slice(&0xd280_0002u32.to_le_bytes()); // mov x2, #0
+    code.extend_from_slice(&0xd280_0003u32.to_le_bytes()); // mov x3, #0
+    code.extend_from_slice(&0xd280_2088u32.to_le_bytes()); // mov x8, #260 (wait4)
+    code.extend_from_slice(&0xd400_0001u32.to_le_bytes()); // svc #0
+    code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret
+
+    let b = emu.core_mut().backend_mut();
+    b.mem_write(code_base, &code).unwrap();
+    b.reg_write(Arm64Reg::X20 as u32, shared_addr).unwrap();
+    b.reg_write(Arm64Reg::X21 as u32, priv_addr).unwrap();
+    b.reg_write(Arm64Reg::X22 as u32, status_addr).unwrap();
+
+    let reaped_pid = emu.call_function(code_base, &[]).unwrap();
+    assert!(reaped_pid > 1000, "expected child PID > 1000, got {reaped_pid}");
+
+    let mut w = [0u8; 4];
+    emu.core().backend().mem_read(status_addr, &mut w).unwrap();
+    assert_eq!(i32::from_le_bytes(w), 42 << 8);
+
+    emu.core().backend().mem_read(shared_addr, &mut w).unwrap();
+    assert_eq!(u32::from_le_bytes(w), 99);
+
+    emu.core().backend().mem_read(priv_addr, &mut w).unwrap();
+    assert_eq!(u32::from_le_bytes(w), 11);
 }

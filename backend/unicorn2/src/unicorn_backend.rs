@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use unidbg_api::arm::backend::{
-    Arm64Reg, ArmReg, Backend, BackendContext, CodeHookFn, HookId, IntrHookFn, MemAccessType,
-    MemHookFn, MemoryPerm,
+    Arm64Reg, ArmReg, Backend, BackendContext, CodeHookFn, CodeStopHookFn, HookId, IntrHookFn,
+    MemAccessType, MemHookFn, MemoryPerm,
 };
 use unidbg_api::arm::{Arch, ArmMode};
 use unidbg_api::error::{Result, UnidbgError};
@@ -25,6 +25,7 @@ pub struct UnicornBackend {
     arch: Arch,
     next_hook_id: u64,
     hooks: HashMap<u64, UcHookId>,
+    code_inline_guard: Option<UcHookId>,
 }
 
 impl UnicornBackend {
@@ -57,7 +58,21 @@ impl UnicornBackend {
             arch,
             next_hook_id: 1,
             hooks: HashMap::new(),
+            code_inline_guard: None,
         })
+    }
+
+    /// Work around Unicorn2 TCG's `hooks_count[UC_HOOK_CODE] == 1` inline hook fast-path bug
+    /// (`tcg-op.h:50`), which bypasses bounds checking and passes a bad `user_data` temp on ARM64.
+    fn ensure_code_hook_guard(&mut self) -> Result<()> {
+        if self.code_inline_guard.is_none() {
+            let guard = self
+                .uc
+                .add_code_hook(0xffff_ffff_ffff_fff0, 0xffff_ffff_ffff_fff4, |_uc, _addr, _size| {})
+                .map_err(|e| UnidbgError::Backend(format!("code_hook_guard failed: {e:?}")))?;
+            self.code_inline_guard = Some(guard);
+        }
+        Ok(())
     }
 
     pub fn arch(&self) -> Arch {
@@ -274,6 +289,7 @@ impl Backend for UnicornBackend {
     }
 
     fn hook_add_code(&mut self, begin: u64, end: u64, mut cb: CodeHookFn) -> Result<HookId> {
+        self.ensure_code_hook_guard()?;
         let uc_hook = self
             .uc
             .add_code_hook(begin, end, move |_uc, addr, size| cb(addr, size))
@@ -284,11 +300,31 @@ impl Backend for UnicornBackend {
         Ok(HookId(id))
     }
 
+    fn hook_add_code_stop(&mut self, begin: u64, end: u64, mut cb: CodeStopHookFn) -> Result<HookId> {
+        self.ensure_code_hook_guard()?;
+        let uc_hook = self
+            .uc
+            .add_code_hook(begin, end, move |uc, addr, size| {
+                if !cb(addr, size) {
+                    let _ = uc.emu_stop();
+                }
+            })
+            .map_err(|e| UnidbgError::Backend(format!("hook_add_code_stop failed: {e:?}")))?;
+        let id = self.next_hook_id;
+        self.next_hook_id += 1;
+        self.hooks.insert(id, uc_hook);
+        Ok(HookId(id))
+    }
+
     fn hook_add_mem(&mut self, begin: u64, end: u64, mut cb: MemHookFn) -> Result<HookId> {
         let uc_hook = self
             .uc
-            .add_mem_hook(HookType::MEM_ALL, begin, end, move |_uc, ty, addr, size, val| {
-                cb(Self::map_mem_type(ty), addr, size, val)
+            .add_mem_hook(HookType::MEM_ALL, begin, end, move |uc, ty, addr, size, val| {
+                let keep_going = cb(Self::map_mem_type(ty), addr, size, val);
+                if !keep_going && matches!(ty, MemType::READ | MemType::WRITE | MemType::FETCH) {
+                    let _ = uc.emu_stop();
+                }
+                keep_going
             })
             .map_err(|e| UnidbgError::Backend(format!("hook_add_mem failed: {e:?}")))?;
         let id = self.next_hook_id;

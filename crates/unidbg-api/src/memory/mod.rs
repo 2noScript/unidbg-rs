@@ -57,7 +57,15 @@ pub trait Memory {
     fn memory_maps(&self) -> Vec<MemoryMap>;
 }
 
+/// Snapshot of private guest memory pages + allocator state for `fork()` isolation.
+#[derive(Clone)]
+pub struct ProcessMemoryImage {
+    pub manager: MemoryManager,
+    pub pages: Vec<(u64, MemoryPerm, Vec<u8>)>,
+}
+
 /// Default virtual memory manager backed by [`rangemap::RangeMap`].
+#[derive(Clone)]
 pub struct MemoryManager {
     arch: Arch,
     pointer_size: usize,
@@ -146,6 +154,175 @@ impl MemoryManager {
             .collect()
     }
 
+    /// Capture a copy-on-switch snapshot of all non-shared guest memory pages (at `PAGE_SIZE` granularity).
+    pub fn capture_process_image(
+        &self,
+        backend: &dyn Backend,
+        shared_ranges: &[(u64, u64)],
+    ) -> Result<ProcessMemoryImage> {
+        let page_is_shared = |p_start: u64, p_end: u64| -> bool {
+            shared_ranges.iter().any(|&(sb, se)| p_start < se && sb < p_end)
+        };
+        let mut pages = Vec::new();
+        for (range, perm) in self.regions.iter() {
+            if perm.is_empty() {
+                continue;
+            }
+            let mut addr = range.start;
+            while addr < range.end {
+                let next = (addr + PAGE_SIZE as u64).min(range.end);
+                if !page_is_shared(addr, next) {
+                    let size = (next - addr) as usize;
+                    let mut data = vec![0u8; size];
+                    if backend.mem_read(addr, &mut data).is_ok() {
+                        pages.push((addr, *perm, data));
+                    }
+                }
+                addr = next;
+            }
+        }
+        Ok(ProcessMemoryImage {
+            manager: self.clone(),
+            pages,
+        })
+    }
+
+    /// Restore private guest memory pages from `image` while keeping `shared_ranges` intact.
+    pub fn restore_process_image(
+        &mut self,
+        backend: &mut dyn Backend,
+        image: &ProcessMemoryImage,
+        shared_ranges: &[(u64, u64)],
+    ) -> Result<()> {
+        let page_is_shared = |p_start: u64, p_end: u64| -> bool {
+            shared_ranges.iter().any(|&(sb, se)| p_start < se && sb < p_end)
+        };
+        let cur_ranges: Vec<(u64, usize)> = self
+            .regions
+            .iter()
+            .flat_map(|(r, _)| {
+                let mut out = Vec::new();
+                let mut addr = r.start;
+                while addr < r.end {
+                    let next = (addr + PAGE_SIZE as u64).min(r.end);
+                    if !page_is_shared(addr, next) {
+                        out.push((addr, (next - addr) as usize));
+                    }
+                    addr = next;
+                }
+                out
+            })
+            .collect();
+        for (base, size) in cur_ranges {
+            let _ = backend.mem_unmap(base, size);
+        }
+
+        // Preserve any current shared pages before cloning metadata
+        let mut shared_entries: Vec<(std::ops::Range<u64>, MemoryPerm, Option<String>)> = Vec::new();
+        for (r, perm) in self.regions.iter() {
+            let mut addr = r.start;
+            while addr < r.end {
+                let next = (addr + PAGE_SIZE as u64).min(r.end);
+                if page_is_shared(addr, next) {
+                    shared_entries.push((addr..next, *perm, self.labels.get(&addr).cloned()));
+                }
+                addr = next;
+            }
+        }
+
+        *self = image.manager.clone();
+
+        for (range, perm, _) in &image.manager.regions_vec() {
+            let mut addr = range.start;
+            while addr < range.end {
+                let next = (addr + PAGE_SIZE as u64).min(range.end);
+                if !page_is_shared(addr, next) {
+                    backend.mem_map(addr, (next - addr) as usize, MemoryPerm::READ | MemoryPerm::WRITE)?;
+                }
+                addr = next;
+            }
+            let _ = perm;
+        }
+        for (base, perm, data) in &image.pages {
+            backend.mem_write(*base, data)?;
+            backend.mem_protect(*base, data.len(), *perm)?;
+        }
+        for (range, perm, _) in image.manager.regions_vec() {
+            if perm.is_empty() {
+                let mut addr = range.start;
+                while addr < range.end {
+                    let next = (addr + PAGE_SIZE as u64).min(range.end);
+                    if !page_is_shared(addr, next) {
+                        backend.mem_protect(addr, (next - addr) as usize, MemoryPerm::NONE)?;
+                    }
+                    addr = next;
+                }
+            }
+        }
+        for (range, perm, label) in shared_entries {
+            self.regions.insert(range.clone(), perm);
+            if let Some(lbl) = label {
+                self.labels.insert(range, lbl);
+            }
+        }
+        Ok(())
+    }
+
+    fn regions_vec(&self) -> Vec<(std::ops::Range<u64>, MemoryPerm, ())> {
+        self.regions.iter().map(|(r, p)| (r.clone(), *p, ())).collect()
+    }
+
+    /// Map strictly at `start` (page-aligned) failing with `Ok(None)` if any page already overlaps (`MAP_FIXED_NOREPLACE`).
+    pub fn try_mmap_noreplace(
+        &mut self,
+        backend: &mut dyn Backend,
+        start: u64,
+        length: usize,
+        perm: MemoryPerm,
+    ) -> Result<Option<u64>> {
+        if length == 0 {
+            return Err(UnidbgError::Backend("mmap length cannot be zero".into()));
+        }
+        let aligned_start = align_down(start, PAGE_SIZE as u64);
+        let aligned_len = align_up((start - aligned_start) + length as u64, PAGE_SIZE as u64) as usize;
+        let end = aligned_start + aligned_len as u64;
+        if self.regions.overlaps(&(aligned_start..end)) {
+            return Ok(None);
+        }
+        self.map_region(backend, aligned_start, aligned_len, perm)?;
+        Ok(Some(aligned_start))
+    }
+
+    /// Returns `true` if any byte in `[start, start + len)` is mapped.
+    pub fn regions_overlap(&self, start: u64, len: usize) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let end = start.saturating_add(len as u64);
+        self.regions.overlaps(&(start..end))
+    }
+
+    /// Grow an existing mapping in place by appending `[addr + old_len, addr + new_len)` if free.
+    pub fn try_grow_in_place(
+        &mut self,
+        backend: &mut dyn Backend,
+        addr: u64,
+        old_len: usize,
+        new_len: usize,
+        perm: MemoryPerm,
+    ) -> Result<bool> {
+        let old_end = align_up(addr + old_len as u64, PAGE_SIZE as u64);
+        let new_end = align_up(addr + new_len as u64, PAGE_SIZE as u64);
+        if new_end <= old_end {
+            return Ok(true);
+        }
+        if self.regions.overlaps(&(old_end..new_end)) {
+            return Ok(false);
+        }
+        self.map_region(backend, old_end, (new_end - old_end) as usize, perm)?;
+        Ok(true)
+    }
+
     /// Map memory respecting `MAP_FIXED`: if `start != 0 && !fixed`, treats `start` as a hint.
     pub fn mmap_with_flags(
         &mut self,
@@ -216,6 +393,7 @@ impl Memory for MemoryManager {
         let aligned = align_up(size as u64, PAGE_SIZE as u64) as usize;
         let base = self.stack_base - aligned as u64;
         self.map_region(backend, base, aligned, MemoryPerm::READ | MemoryPerm::WRITE)?;
+        self.set_region_label(base, aligned, "[stack]");
         let top = self.stack_base;
         self.set_stack_point(backend, top)?;
         Ok(top)
@@ -384,6 +562,13 @@ mod tests {
         assert_eq!(maps[0], MemoryMap { base: a, size: 0x1000, perm: MemoryPerm::READ | MemoryPerm::WRITE });
         assert_eq!(maps[1], MemoryMap { base: a + 0x2000, size: 0x1000, perm: MemoryPerm::READ | MemoryPerm::WRITE });
         assert_eq!(maps[2], MemoryMap { base: b, size: 0x1000, perm: MemoryPerm::READ | MemoryPerm::EXEC });
+
+        // MAP_FIXED_NOREPLACE: overlaps `b` -> None; unmapped middle page -> Some(a + 0x1000)
+        assert_eq!(mem.try_mmap_noreplace(&mut backend, b, 0x1000, MemoryPerm::READ).unwrap(), None);
+        assert_eq!(
+            mem.try_mmap_noreplace(&mut backend, a + 0x1000, 0x1000, MemoryPerm::READ).unwrap(),
+            Some(a + 0x1000)
+        );
     }
 
     #[test]

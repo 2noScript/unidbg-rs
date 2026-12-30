@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/unidbg-api",
     "crates/unidbg-android",
+    "crates/unidbg-art",
     "crates/unidbg-ios",
     "crates/unidbg-cli",
     "backend/unicorn2",
@@ -12,7 +13,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.4"
+version = "0.1.5"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/2noScript/unidbg-rs"

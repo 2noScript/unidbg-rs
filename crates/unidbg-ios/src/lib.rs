@@ -1,7 +1,10 @@
+pub mod app;
 pub mod emulator;
+pub mod firmware;
 pub mod fixup_chains;
 pub mod hook;
 pub mod ipa;
 pub mod macho_loader;
 pub mod objc;
+pub mod shared_cache;
 pub mod syscall;

@@ -51,6 +51,7 @@ jobs:
           publish_if_needed unidbg-ios
           sleep 20
 
+          publish_if_needed unidbg-art
           publish_if_needed unidbg-cli
 
   publish-hypervisor:

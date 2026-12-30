@@ -16,19 +16,25 @@ An **idiomatic Rust** port of [**unidbg**](https://github.com/zhkl0228/unidbg) �
 - **Tracing & Disassembly**: `AssemblyCodeDumper` (`capstone`-powered ARM32/Thumb/ARM64 disassembly), `TraceMemoryHook` (filtered `READ`/`WRITE` tracing), and `RegAccessPrinter`.
 - **Hooking & Unwinding**: `InlineHook` (pure-Rust ARM64 & ARM32 trampolines), `SimpleArmUnwinder` / `SimpleArm64Unwinder` with `cpp_demangle` C++ symbol demangling.
 - **Debugging & Concurrency**:
-  - `GdbServer`: GDB Remote Serial Protocol (RSP) over TCP (`?`, `qSupported`, `g`, `m`, `M`, `Z0`, `z0`, `s`, `c`, `k`).
+  - `GdbServer`: GDB Remote Serial Protocol (RSP) over TCP (`?`, `qSupported`, `g`, `m`, `M`, `Z0`–`Z4`, `z0`–`z4`, `s`, `c`, `k`).
+  - `DebugRegisters` & `HardwareDebugController`: ARMv8 hardware breakpoints & watchpoints (`DBGBVR`/`DBGBCR` & `DBGWVR`/`DBGWCR`).
   - `WorkerPool`: Multi-threaded worker pool running independent emulator instances per thread.
-  - Cooperative `UniThreadDispatcher`, `SignalOps`, and `FileSystem` / `FileIO` / `IOResolver` traits.
+  - Cooperative `UniThreadDispatcher`, `SignalOps` with fault mask unwind, and `FileSystem` / `FileIO` / `IOResolver` traits.
 
 ### Android Emulation (`unidbg-android`)
+- **High-Level `AndroidApp` & Android 16 (`sdk36`) Linker**:
+  - `AndroidApp` builder auto-detects APKs, unpacked directories, or 32/64-bit ELFs and selects SDK 36 (ARM64) or SDK 23 (ARM32).
+  - `BionicLinker` (`ld-android.so` / `linker64`) + `ThreadLocals` (`PT_TLS`, `R_AARCH64_TLS_TPREL64`, `R_AARCH64_TLSDESC`) + `STT_GNU_IFUNC` (`__ifunc_arg_t`) + `AuxiliaryVector` (`/proc/self/auxv`).
 - **ELF32 / ELF64 Dynamic Linker (`AndroidElfLoader`)**:
-  - `PT_LOAD` mapping with page alignment and `MemoryPerm` enforcement.
+  - `PT_LOAD` mapping with page alignment, `MemoryPerm` enforcement, and resolver preference for core Bionic libraries.
   - ARM64 & ARM32 relocations (`RELATIVE`, `GLOB_DAT`, `JUMP_SLOT`, `ABS64`/`ABS32`, `IRELATIVE`/IFUNC, `DT_RELR`).
-  - `.preinit_array`, `.init`, `.init_array` (including topological dependency initialization on ARM64) and `ET_EXEC` / PIE `call_entry`.
-  - Virtual linker & allocator hooks: `dlopen`, `dlsym`, `malloc`, `calloc`, `realloc`, `free`, `__system_property_get`.
-- **Linux Syscalls & VFS (`LinuxFileSystem`)**:
-  - ARM32 EABI and ARM64 `asm-generic` syscall dispatchers (`openat`, `read`, `write`, `lseek`, `fstat`, `newfstatat`, `mmap`, `munmap`, `mprotect`, `brk`, `pipe2`, `uname`, `clock_gettime`, `gettimeofday`, `getrandom`, `clone` + `run_threads()`, `futex`, `exit`/`exit_group`, etc.).
-  - Virtual files (`/dev/urandom`, `/dev/null`, `/dev/zero`, `/proc/self/maps`, `/proc/self/cmdline`, `/proc/cpuinfo`, `/proc/meminfo`, custom `IOResolver`s).
+  - `.preinit_array`, `.init`, `.init_array` (including Android 8+ `(argc, argv, envp)` args and topological dependency init) and `ET_EXEC` / PIE `call_entry`.
+  - Virtual linker & allocator hooks: `dlopen`, `dlsym`, `dladdr`, `dlerror`, `dlclose`, `dl_iterate_phdr`, `malloc`, `calloc`, `realloc`, `free`, `__system_property_get`/`find`/`read`.
+- **Linux Syscalls, Multi-Process & VFS (`LinuxFileSystem`)**:
+  - ARM32 EABI and ARM64 `asm-generic` syscall dispatchers (`openat`, `faccessat`, `read`, `write`, `lseek`, `fstat`, `newfstatat`, `mmap`/`MAP_SHARED`/`MAP_FIXED_NOREPLACE`, `mremap`/`MREMAP_DONTUNMAP`, `msync`, `madvise`/`MADV_DONTNEED`, `munmap`, `mprotect`, `ioctl`/`FIONREAD`/`-ENOTTY`, `brk`, `pipe2`, `uname`, `clock_gettime`, `gettimeofday`, `getrandom`, `clone`/`fork`/`vfork`/`wait4`, `ptrace` `NT_ARM_HW_BREAK`/`WATCH`, `futex`, `exit`/`exit_group`).
+  - Virtual files (`/dev/urandom`, `/dev/null`, `/dev/zero`, `/proc/self/maps` with `[stack]` tracking, `/proc/self/auxv`, `/proc/self/environ`, `/proc/self/cmdline`, `/proc/cpuinfo`, `/proc/meminfo`, custom `IOResolver`s).
+- **Frida Gadget & Script Bridge (`frida`)**:
+  - `FridaRunner` & `FridaVfsOverlay` supporting `script` and `listen` configs plus lazy `Java`/`ObjC`/`Swift` bridge injection.
 - **DalvikVM & JNI Bridge (`dvm`)**:
   - `DalvikVM` (32-bit & 64-bit) with `JavaVM` + 233-entry `JNIEnv` table, `LocalRef`/`GlobalRef`, `RegisterNatives`, `DvmClass` inheritance (`GetSuperclass`), `DvmObject` (`String`, `ByteArray`, `IntArray`, `ObjectArray`, `Boolean`, `Int`, `Long`).
   - AAPCS32 & AAPCS64 `VaList` argument decoding.
@@ -36,9 +42,16 @@ An **idiomatic Rust** port of [**unidbg**](https://github.com/zhkl0228/unidbg) �
   - Virtual modules: `AndroidModule`, `JniGraphics`, `MediaNdkModule`, `SystemProperties`.
 - **PLT/GOT Hooking**: `XHook` (`register` + `refresh`).
 
+### Android ART / DEX Execution (`unidbg-art`)
+- **DEX Parser (`DexFile`)**: Parses `.dex` (`035`–`039`) strings, types, protos, fields, methods, `class_defs`, `code_item` instructions, `try/catch` tables, and loads `classes*.dex` from `.apk` / `.jar` archives.
+- **Dalvik Bytecode Interpreter & `ArtApp` (`ArtRuntime`)**: Executes DEX bytecode (`const*`, `move*`, `return*`, `iget*/iput*`, `sget*/sput*`, `aget*/aput*`, `if-*`, `switch`, `try/catch`), auto-runs `<clinit>`, supports Xposed-style `hook_method` replacement, and bridges `ACC_NATIVE` methods to `AndroidEmulator` (`DalvikVM`).
+
 ### iOS Emulation (`unidbg-ios`)
+- **High-Level `DarwinApp`, `DyldSharedCache` & IPSW (`firmware`)**:
+  - `DarwinApp` auto-detects `.ipa`, Mach-O binaries, and `.app` bundles.
+  - `DyldSharedCache` parses `dyld_v1 arm64`/`arm64e` headers (including split sub-caches) and maps segments into guest memory; `IpswArchive` reads `BuildManifest.plist` and OS/Cryptex image entries.
 - **Mach-O & Dyld (`MachOLoader`)**: Mach-O 32/64 and Fat/Universal binary loading via `goblin::mach`, plus `FixupChains` (`apply_64_rebase_chain`).
-- **Darwin Syscalls & IPA (`IpaLoader`)**: BSD syscalls + Mach traps (`svc #0x80`) and `.ipa` / `Info.plist` parsing (`zip` + `plist`).
+- **Darwin Syscalls & IPA (`IpaLoader`)**: BSD syscalls (`munmap`, `mprotect`, `getpid`, `exit`) + Mach traps (`svc #0x80`) and `.ipa` / `Info.plist` parsing (`zip` + `plist`).
 - **ObjC & Hooking**: `ObjcRuntime` (`objc_getClass`, `sel_registerName`, `objc_msgSend`), `FishHook`, and `Substrate`.
 
 ### CPU Backends
@@ -56,9 +69,10 @@ An **idiomatic Rust** port of [**unidbg**](https://github.com/zhkl0228/unidbg) �
 ```text
 unidbg-rs/
 ├── crates/
-│   ├── unidbg-api/        # Core traits, memory, SVC, hooks, trace, GDB RSP, worker pool
-│   ├── unidbg-android/    # Android ELF loader, Linux syscalls, VFS, DalvikVM/JNI, XHook
-│   ├── unidbg-ios/        # Mach-O loader, Darwin syscalls, IPA loader, ObjC, FishHook/Substrate
+│   ├── unidbg-api/        # Core traits, memory, SVC, hooks, trace, HW debug, GDB RSP, worker pool
+│   ├── unidbg-android/    # Android ELF/BionicLinker (sdk36), syscalls, fork/MAP_SHARED, VFS, JNI, Frida, AndroidApp
+│   ├── unidbg-art/        # DEX parser, Dalvik bytecode interpreter, Xposed hooks, ArtApp
+│   ├── unidbg-ios/        # Mach-O loader, DyldSharedCache, IPSW firmware, DarwinApp, IPA, ObjC, FishHook/Substrate
 │   └── unidbg-cli/        # CLI tool (`exec`, `jni`, `gdb`)
 ├── backend/
 │   ├── unicorn2/          # Unicorn Engine 2 backend
@@ -96,6 +110,8 @@ Add the crates you need from [crates.io](https://crates.io/crates/unidbg-android
 unidbg-api = "0.1"
 unidbg-android = "0.1"
 unidbg-unicorn2 = "0.1"
+# For Android ART/DEX bytecode execution:
+# unidbg-art = "0.1"
 # For iOS emulation:
 # unidbg-ios = "0.1"
 ```

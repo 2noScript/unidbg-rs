@@ -1,4 +1,4 @@
-use crate::arm::backend::MemoryPerm;
+use crate::arm::backend::{MemAccessType, MemoryPerm};
 use thiserror::Error;
 
 /// Unified error type for `unidbg-rs`.
@@ -9,6 +9,16 @@ pub enum UnidbgError {
         addr: u64,
         size: usize,
         perm: MemoryPerm,
+    },
+
+    #[error("hardware breakpoint hit at {0:#x}")]
+    HardwareBreakpoint(u64),
+
+    #[error("hardware watchpoint hit at {addr:#x} ({access:?}) from {pc:#x}")]
+    HardwareWatchpoint {
+        addr: u64,
+        access: MemAccessType,
+        pc: u64,
     },
 
     #[error("emulator stopped with status {0}")]

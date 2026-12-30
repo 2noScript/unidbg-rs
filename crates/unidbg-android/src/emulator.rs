@@ -1,3 +1,4 @@
+use crate::auxv::{AuxiliaryVector, AT_BASE};
 use crate::elf_loader::{AndroidElfLoader, ElfLibraryFile};
 use crate::fs::LinuxFileSystem;
 use crate::ld::{
@@ -6,11 +7,14 @@ use crate::ld::{
 };
 use crate::module::LinuxModule;
 use crate::resolver::AndroidResolver;
-use crate::syscall::{AndroidSyscallHandler, ClonedThread, TaskWait};
+use crate::syscall::{
+    AndroidSyscallHandler, ClonedThread, ForkedChild, SharedMapping, TaskWait, WAIT_MAGIC_STOP,
+};
 use crate::system_property::{
     register_system_property_find_read, SystemPropertyGetSvc, SystemPropertyProvider,
 };
-use std::cell::RefCell;
+use crate::tls::{BionicLinker, TlsDescResolverSvc, BIONIC_SDK_BAKLAVA};
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -20,6 +24,7 @@ use unidbg_api::arm::{Arch, ArmMode};
 use unidbg_api::emulator::{Emulator, EmulatorCore, Family};
 use unidbg_api::error::{Result, UnidbgError};
 use unidbg_api::pointer::UnidbgPointer;
+use unidbg_api::signal::SigSet;
 use unidbg_api::spi::LibraryFile;
 
 struct ManagedTask {
@@ -40,7 +45,21 @@ pub struct AndroidEmulator {
     fs: Rc<RefCell<LinuxFileSystem>>,
     resolver: Option<AndroidResolver>,
     sys_props: SystemPropertyProvider,
+    sdk: u32,
     lr_stop_addr: u64,
+    auxv: AuxiliaryVector,
+    preinit_args_ptr: u64,
+    init_argv_ptr: u64,
+    init_envp_ptr: u64,
+    ifunc_arg_ptr: u64,
+    resolved_irels: HashSet<u64>,
+    bionic_linker: Option<BionicLinker>,
+    sig_mask: Rc<Cell<SigSet>>,
+    pid: Rc<Cell<u32>>,
+    ppid: Rc<Cell<u32>>,
+    pending_forks: Rc<RefCell<Vec<ForkedChild>>>,
+    child_statuses: Rc<RefCell<HashMap<u32, Option<i32>>>>,
+    shared_mappings: Rc<RefCell<Vec<SharedMapping>>>,
     initialized_modules: HashSet<String>,
     pending_threads: Rc<RefCell<Vec<ClonedThread>>>,
     in_spawned_thread: Rc<RefCell<bool>>,
@@ -79,6 +98,13 @@ impl AndroidEmulator {
         let pending_wait = Rc::new(RefCell::new(None));
         let futex_wakes = Rc::new(RefCell::new(HashMap::new()));
         let thread_deadline = Rc::new(RefCell::new(None));
+        let sig_mask = Rc::new(Cell::new(SigSet::default()));
+        let pid = Rc::new(Cell::new(core.pid()));
+        let ppid = Rc::new(Cell::new(core.pid()));
+        let pending_forks = Rc::new(RefCell::new(Vec::new()));
+        let child_statuses = Rc::new(RefCell::new(HashMap::new()));
+        let shared_mappings = Rc::new(RefCell::new(Vec::new()));
+        let hw_debug = core.hw_debug_controller();
         let syscall_handler = AndroidSyscallHandler::with_scheduler_state(
             arch,
             fs.clone(),
@@ -88,11 +114,29 @@ impl AndroidEmulator {
             pending_wait.clone(),
             futex_wakes.clone(),
             thread_deadline.clone(),
+        )
+        .with_signal_mask(sig_mask.clone())
+        .with_process_state(
+            pid.clone(),
+            ppid.clone(),
+            pending_forks.clone(),
+            child_statuses.clone(),
+            shared_mappings.clone(),
+            Some(hw_debug),
         );
         core.set_syscall_handler(Box::new(syscall_handler));
 
         let loader = Rc::new(RefCell::new(AndroidElfLoader::new(arch)));
+        let tls_desc_addr = core.register_svc(Box::new(TlsDescResolverSvc::new(
+            loader.borrow().tls_locals().clone(),
+        )))?;
+        loader
+            .borrow()
+            .tls_locals()
+            .borrow_mut()
+            .set_descriptor_resolver(tls_desc_addr);
 
+        let sdk = resolver.as_ref().map(|r| r.sdk()).unwrap_or(23);
         let search_dirs = resolver
             .as_ref()
             .map(|r| r.search_dirs().to_vec())
@@ -140,11 +184,11 @@ impl AndroidEmulator {
         // Dedicated LR stop address so `call_function` returns cleanly
         let lr_stop_addr = core.mmap(0, 0x1000, MemoryPerm::READ | MemoryPerm::EXEC)?;
 
-        // Map a 12 KiB TLS + preinit page (bionic libc reads TPIDR_EL0 / C13_C0_3)
-        let tls_addr = core.mmap(0, 0x3000, MemoryPerm::READ | MemoryPerm::WRITE)?;
+        // Map a 16 KiB TLS + preinit page (bionic libc reads TPIDR_EL0 / C13_C0_3)
+        let tls_addr = core.mmap(0, 0x4000, MemoryPerm::READ | MemoryPerm::WRITE)?;
         let tls_base = tls_addr + 0x200;
         let pthread_ptr = tls_base + 0x200;
-        let pid = core.pid();
+        let tls_pid = core.pid();
 
         // Build KernelArgumentBlock for TLS_SLOT_BIONIC_PREINIT:
         // struct KernelArgumentBlock { uintptr_t argc; char** argv; char** envp; ElfW(auxv_t)* auxv; }
@@ -161,11 +205,14 @@ impl AndroidEmulator {
         let auxv_ptr = tls_addr + 0x2400;
         let preinit_ptr = tls_addr + 0x2500;
         let env_str_base = tls_addr + 0x2600;
+        let auxv_str_base = tls_addr + 0x2800;
         let envs = [
             "ANDROID_DATA=/data",
             "ANDROID_ROOT=/system",
             "PATH=/sbin:/vendor/bin:/system/sbin:/system/bin:/system/xbin",
         ];
+        fs.borrow_mut()
+            .update_environ(format!("{}\0", envs.join("\0")).into_bytes());
         let ptr_sz = if arch == Arch::Arm64 { 8usize } else { 4usize };
         let mut env_str_cursor = env_str_base;
         let mut env_ptrs = Vec::with_capacity(envs.len());
@@ -174,17 +221,14 @@ impl AndroidEmulator {
             env_ptrs.push(env_str_cursor);
             env_str_cursor += (env.len() + 1) as u64;
         }
-        let hwcap: u64 = if arch == Arch::Arm64 { 0xff } else { 0x1fb };
-        let aux_entries: [(u64, u64); 8] = [
-            (6, 4096),        // AT_PAGESZ
-            (16, hwcap),      // AT_HWCAP
-            (25, random_ptr), // AT_RANDOM
-            (11, 1000),       // AT_UID
-            (12, 1000),       // AT_EUID
-            (13, 1000),       // AT_GID
-            (14, 1000),       // AT_EGID
-            (0, 0),           // AT_NULL
-        ];
+        let mut auxv = AuxiliaryVector::new(
+            arch,
+            sdk,
+            auxv_ptr,
+            auxv_str_base,
+            random_ptr,
+            core.backend_mut(),
+        )?;
 
         match arch {
             Arch::Arm64 => {
@@ -192,7 +236,7 @@ impl AndroidEmulator {
                 core.backend_mut().mem_write(tls_base, &tls_base.to_le_bytes())?;
                 core.backend_mut().mem_write(tls_base + 8, &pthread_ptr.to_le_bytes())?;
                 core.backend_mut().mem_write(tls_base + 24, &preinit_ptr.to_le_bytes())?;
-                core.backend_mut().mem_write(pthread_ptr + 0x10, &pid.to_le_bytes())?;
+                core.backend_mut().mem_write(pthread_ptr + 0x10, &tls_pid.to_le_bytes())?;
 
                 core.backend_mut().mem_write(argv_ptr, &prog_name_ptr.to_le_bytes())?;
                 core.backend_mut().mem_write(argv_ptr + 8, &0u64.to_le_bytes())?;
@@ -200,11 +244,6 @@ impl AndroidEmulator {
                     core.backend_mut().mem_write(envp_ptr + (i as u64) * 8, &p.to_le_bytes())?;
                 }
                 core.backend_mut().mem_write(envp_ptr + (env_ptrs.len() as u64) * 8, &0u64.to_le_bytes())?;
-                for (i, (k, v)) in aux_entries.iter().enumerate() {
-                    let off = (i as u64) * 16;
-                    core.backend_mut().mem_write(auxv_ptr + off, &k.to_le_bytes())?;
-                    core.backend_mut().mem_write(auxv_ptr + off + 8, &v.to_le_bytes())?;
-                }
                 for (i, w) in [1u64, argv_ptr, envp_ptr, auxv_ptr].iter().enumerate() {
                     core.backend_mut().mem_write(preinit_ptr + (i as u64) * 8, &w.to_le_bytes())?;
                 }
@@ -214,7 +253,7 @@ impl AndroidEmulator {
                 core.backend_mut().mem_write(tls_base, &(tls_base as u32).to_le_bytes())?;
                 core.backend_mut().mem_write(tls_base + 4, &(pthread_ptr as u32).to_le_bytes())?;
                 core.backend_mut().mem_write(tls_base + 12, &(preinit_ptr as u32).to_le_bytes())?;
-                core.backend_mut().mem_write(pthread_ptr + 0x0c, &pid.to_le_bytes())?;
+                core.backend_mut().mem_write(pthread_ptr + 0x0c, &tls_pid.to_le_bytes())?;
 
                 core.backend_mut().mem_write(argv_ptr, &(prog_name_ptr as u32).to_le_bytes())?;
                 core.backend_mut().mem_write(argv_ptr + 4, &0u32.to_le_bytes())?;
@@ -222,16 +261,42 @@ impl AndroidEmulator {
                     core.backend_mut().mem_write(envp_ptr + (i as u64) * 4, &(*p as u32).to_le_bytes())?;
                 }
                 core.backend_mut().mem_write(envp_ptr + (env_ptrs.len() as u64) * 4, &0u32.to_le_bytes())?;
-                for (i, (k, v)) in aux_entries.iter().enumerate() {
-                    let off = (i as u64) * 8;
-                    core.backend_mut().mem_write(auxv_ptr + off, &(*k as u32).to_le_bytes())?;
-                    core.backend_mut().mem_write(auxv_ptr + off + 4, &(*v as u32).to_le_bytes())?;
-                }
                 for (i, w) in [1u32, argv_ptr as u32, envp_ptr as u32, auxv_ptr as u32].iter().enumerate() {
                     core.backend_mut().mem_write(preinit_ptr + (i as u64) * 4, &w.to_le_bytes())?;
                 }
                 core.backend_mut().reg_write(ArmReg::C13C0_3 as u32, tls_base)?;
             }
+        }
+
+        let bionic_linker = if sdk == BIONIC_SDK_BAKLAVA && arch == Arch::Arm64 {
+            if let Some(linker_path) = resolver.as_ref().and_then(|r| r.linker64_path()) {
+                let mut hook_map = HashMap::new();
+                hook_map.insert("dlopen", dlopen_addr);
+                hook_map.insert("dlsym", dlsym_addr);
+                hook_map.insert("dladdr", dladdr_addr);
+                hook_map.insert("dlerror", dlerror_addr);
+                hook_map.insert("dlclose", dlclose_addr);
+                hook_map.insert("dl_iterate_phdr", dl_iterate_phdr_addr);
+                let linker = BionicLinker::initialize(&mut core, &loader, linker_path, &hook_map)?;
+                auxv.set(AT_BASE, linker.base(), core.backend_mut())?;
+                Some(linker)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        fs.borrow_mut().update_auxv(auxv.to_bytes());
+
+        // struct __ifunc_arg_t { uint64_t _size; uint64_t _hwcap; uint64_t _hwcap2; }
+        let ifunc_arg_ptr = tls_addr + 0x2540;
+        if arch == Arch::Arm64 {
+            let hwcap = 0xffu64;
+            let hwcap2 = if sdk == BIONIC_SDK_BAKLAVA { 0xffu64 } else { 0x3fu64 };
+            let b = core.backend_mut();
+            b.mem_write(ifunc_arg_ptr, &24u64.to_le_bytes())?;
+            b.mem_write(ifunc_arg_ptr + 8, &hwcap.to_le_bytes())?;
+            b.mem_write(ifunc_arg_ptr + 16, &hwcap2.to_le_bytes())?;
         }
 
         Ok(Self {
@@ -240,7 +305,21 @@ impl AndroidEmulator {
             fs,
             resolver,
             sys_props,
+            sdk,
             lr_stop_addr,
+            auxv,
+            preinit_args_ptr: preinit_ptr,
+            init_argv_ptr: argv_ptr,
+            init_envp_ptr: envp_ptr,
+            ifunc_arg_ptr,
+            resolved_irels: HashSet::new(),
+            bionic_linker,
+            sig_mask,
+            pid,
+            ppid,
+            pending_forks,
+            child_statuses,
+            shared_mappings,
             initialized_modules: HashSet::new(),
             pending_threads,
             in_spawned_thread,
@@ -269,9 +348,70 @@ impl AndroidEmulator {
         Ok(module)
     }
 
-    pub fn call_init_functions(&mut self, module: &LinuxModule) -> Result<()> {
+    fn ensure_main_thread_started(&mut self) -> Result<()> {
+        if let Some(linker) = self.bionic_linker.as_mut() {
+            if !linker.is_main_started() {
+                let tls_rc = self.loader.borrow().tls_locals().clone();
+                let mut tls = tls_rc.borrow_mut();
+                linker.start_main_thread(&mut self.core, &mut tls, self.preinit_args_ptr)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve_ifunc_slot(&mut self, resolver: u64) -> Result<u64> {
+        if let Some(cached) = self.loader.borrow().cached_ifunc(resolver) {
+            return Ok(cached);
+        }
+        let picked = if self.core.arch() == Arch::Arm64 {
+            const IFUNC_ARG_HWCAP: u64 = 1u64 << 62;
+            let hwcap = 0xffu64 | IFUNC_ARG_HWCAP;
+            self.call_function(resolver, &[hwcap, self.ifunc_arg_ptr])?
+        } else {
+            self.call_function(resolver, &[0x1fbu64])?
+        };
+        self.loader.borrow_mut().record_picked_ifunc(resolver, picked);
+        Ok(picked)
+    }
+
+    fn resolve_all_ifuncs(&mut self) -> Result<()> {
+        let (irels, slots) = self.loader.borrow_mut().take_pending_ifunc_work();
         let arch = self.core.arch();
-        let pending: Vec<(String, Vec<(u64, u64)>, Vec<u64>)> = {
+        for (slot, resolver) in irels {
+            if resolver == 0 || !self.resolved_irels.insert(slot) {
+                continue;
+            }
+            let picked = self.resolve_ifunc_slot(resolver)?;
+            if arch == Arch::Arm64 {
+                self.core.backend_mut().mem_write(slot, &picked.to_le_bytes())?;
+            } else {
+                self.core.backend_mut().mem_write(slot, &(picked as u32).to_le_bytes())?;
+            }
+        }
+        for (slot, resolver, addend) in slots {
+            if resolver == 0 {
+                continue;
+            }
+            let picked = self.resolve_ifunc_slot(resolver)?;
+            let val = (picked as i64 + addend) as u64;
+            if arch == Arch::Arm64 {
+                self.core.backend_mut().mem_write(slot, &val.to_le_bytes())?;
+            } else {
+                self.core.backend_mut().mem_write(slot, &(val as u32).to_le_bytes())?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn call_init_functions(&mut self, module: &LinuxModule) -> Result<()> {
+        self.ensure_main_thread_started()?;
+        self.resolve_all_ifuncs()?;
+        let init_args: Vec<u64> = if self.sdk >= 26 {
+            vec![1, self.init_argv_ptr, self.init_envp_ptr]
+        } else {
+            Vec::new()
+        };
+        let pending: Vec<(String, Vec<u64>)> = {
             let loader = self.loader.borrow();
             loader
                 .modules()
@@ -280,47 +420,21 @@ impl AndroidEmulator {
                     !self.initialized_modules.contains(&m.name)
                         && (m.name == module.name || !loader.has_unresolved_symbols(&m.name))
                 })
-                .map(|m| {
-                    (
-                        m.name.clone(),
-                        m.irelative_relocs.clone(),
-                        m.init_functions.clone(),
-                    )
-                })
+                .map(|m| (m.name.clone(), m.init_functions.clone()))
                 .collect()
         };
-        for (name, irels, inits) in pending {
+        for (name, inits) in pending {
             self.initialized_modules.insert(name);
-            for (slot, resolver) in irels {
-                if resolver != 0 {
-                    let resolved = self.call_function(resolver, &[])?;
-                    if arch == Arch::Arm64 {
-                        self.core.backend_mut().mem_write(slot, &resolved.to_le_bytes())?;
-                    } else {
-                        self.core.backend_mut().mem_write(slot, &(resolved as u32).to_le_bytes())?;
-                    }
-                }
-            }
             for init_addr in inits {
                 if init_addr != 0 {
-                    let _ = self.call_function(init_addr, &[])?;
+                    let _ = self.call_function(init_addr, &init_args)?;
                 }
             }
         }
         if self.initialized_modules.insert(module.name.clone()) {
-            for &(slot, resolver) in &module.irelative_relocs {
-                if resolver != 0 {
-                    let resolved = self.call_function(resolver, &[])?;
-                    if arch == Arch::Arm64 {
-                        self.core.backend_mut().mem_write(slot, &resolved.to_le_bytes())?;
-                    } else {
-                        self.core.backend_mut().mem_write(slot, &(resolved as u32).to_le_bytes())?;
-                    }
-                }
-            }
             for &init_addr in &module.init_functions {
                 if init_addr != 0 {
-                    let _ = self.call_function(init_addr, &[])?;
+                    let _ = self.call_function(init_addr, &init_args)?;
                 }
             }
         }
@@ -548,17 +662,21 @@ impl AndroidEmulator {
         if module.entry_point == 0 {
             return Err(UnidbgError::ElfLoad(format!("{} has no entry point", module.name)));
         }
+        self.ensure_main_thread_started()?;
+        self.resolve_all_ifuncs()?;
 
         let arch = self.core.arch();
         let ptr_sz = if arch == Arch::Arm64 { 8usize } else { 4usize };
-        let mut sp = self.core.memory().stack_point();
+        let exec_path = module.path.as_deref().unwrap_or(&module.name);
+        self.auxv
+            .set_program(module, exec_path, self.core.backend_mut())?;
+        let auxv = self.auxv.pairs_with_null();
+        self.fs.borrow_mut().update_auxv(self.auxv.to_bytes());
 
-        // Write 16 random bytes for AT_RANDOM
-        sp -= 16;
-        let at_random_addr = sp;
-        self.core
-            .backend_mut()
-            .mem_write(at_random_addr, &[0x11u8; 16])?;
+        let mut sp = self.core.memory().stack_point();
+        // Reserve padding below stack top so SIMD string routines (e.g. Android 16 libc strrchr)
+        // never cross the unmapped page boundary at STACK_BASE.
+        sp -= 256;
 
         // Write argv strings on stack
         let mut argv_ptrs = Vec::with_capacity(args.len());
@@ -571,19 +689,6 @@ impl AndroidEmulator {
 
         // Align stack to 16 bytes
         sp &= !0xf;
-
-        // Build auxv pairs
-        let hwcap: u64 = if arch == Arch::Arm64 { 0xff } else { 0x1fb };
-        let auxv: [(u64, u64); 8] = [
-            (3, module.phdr_addr),           // AT_PHDR
-            (4, module.phentsize as u64),    // AT_PHENT
-            (5, module.phnum as u64),        // AT_PHNUM
-            (6, 0x1000),                     // AT_PAGESZ
-            (9, module.entry_point),         // AT_ENTRY
-            (16, hwcap),                     // AT_HWCAP
-            (25, at_random_addr),            // AT_RANDOM
-            (0, 0),                          // AT_NULL
-        ];
 
         // Compute total words to push so final SP is 16-byte aligned:
         // 1 (argc) + argv_ptrs.len() + 1 (NULL) + 1 (envp NULL) + auxv.len() * 2
@@ -602,6 +707,7 @@ impl AndroidEmulator {
             push_word(b, &mut sp, v)?;
             push_word(b, &mut sp, k)?;
         }
+        let stack_auxv_ptr = sp;
         push_word(b, &mut sp, 0)?; // envp NULL
         push_word(b, &mut sp, 0)?; // argv NULL
         for &p in argv_ptrs.iter().rev() {
@@ -609,14 +715,32 @@ impl AndroidEmulator {
         }
         push_word(b, &mut sp, args.len() as u64)?;
 
+        if let Some(linker) = self.bionic_linker.as_ref() {
+            linker.update_auxv_ptr(self.core.backend_mut(), stack_auxv_ptr)?;
+        }
+
         let (backend, memory) = self.core.parts_mut();
         memory.set_stack_point(backend, sp)?;
 
-        match self.core.emulate(module.entry_point, self.lr_stop_addr) {
+        let saved_mask = self.sig_mask.get();
+        let res = match self.emulate_with_forks(module.entry_point, self.lr_stop_addr) {
             Ok(v) => Ok(v as i64),
-            Err(UnidbgError::StopEmulator(code)) => Ok(code),
-            Err(e) => Err(e),
+            Err(UnidbgError::StopEmulator(code)) => {
+                if let Some(linker) = self.bionic_linker.as_ref() {
+                    linker.on_exit(&self.loader.borrow(), self.core.backend_mut());
+                }
+                self.sync_shared_mappings()?;
+                Ok(code)
+            }
+            Err(e) => {
+                self.sig_mask.set(saved_mask);
+                Err(e)
+            }
+        };
+        if res.is_ok() {
+            let _ = self.sync_shared_mappings();
         }
+        res
     }
 
     pub fn find_symbol(&self, name: &str) -> Option<u64> {
@@ -681,7 +805,197 @@ impl AndroidEmulator {
                     .reg_write(ArmReg::LR as u32, self.lr_stop_addr)?;
             }
         }
-        self.core.emulate(addr, self.lr_stop_addr)
+        let saved_mask = self.sig_mask.get();
+        match self.emulate_with_forks(addr, self.lr_stop_addr) {
+            Ok(v) => {
+                let _ = self.sync_shared_mappings();
+                Ok(v)
+            }
+            Err(UnidbgError::StopEmulator(code)) => {
+                if let Some(linker) = self.bionic_linker.as_ref() {
+                    linker.on_exit(&self.loader.borrow(), self.core.backend_mut());
+                }
+                let _ = self.sync_shared_mappings();
+                Err(UnidbgError::StopEmulator(code))
+            }
+            Err(e) => {
+                self.sig_mask.set(saved_mask);
+                Err(e)
+            }
+        }
+    }
+
+    fn shared_ranges(&self) -> Vec<(u64, u64)> {
+        self.shared_mappings
+            .borrow()
+            .iter()
+            .map(|m| (m.base, m.base + m.size as u64))
+            .collect()
+    }
+
+    pub fn sync_shared_mappings(&self) -> Result<()> {
+        let backend = self.core.backend();
+        for m in self.shared_mappings.borrow_mut().iter_mut() {
+            m.sync_to_file(backend)?;
+        }
+        Ok(())
+    }
+
+    fn run_forked_child_to_completion(&mut self, mut child: ForkedChild) -> Result<i32> {
+        let arch = self.core.arch();
+        let shared = self.shared_ranges();
+
+        let parent_pid = self.pid.get();
+        let parent_ppid = self.ppid.get();
+        let parent_mask = self.sig_mask.get();
+        let mut p_ctx = self.core.backend().context_alloc()?;
+        self.core.backend().context_save(p_ctx.as_mut())?;
+
+        let parent_img = if child.is_vfork {
+            None
+        } else {
+            let (b, m) = self.core.parts_mut();
+            Some(m.capture_process_image(b, &shared)?)
+        };
+        let mut swapped_fds = child.fds.take();
+        if let Some(ref mut fds) = swapped_fds {
+            self.fs.borrow_mut().swap_fds(fds);
+        }
+
+        if let Some(ref img) = child.memory_image {
+            let (b, m) = self.core.parts_mut();
+            m.restore_process_image(b, img, &shared)?;
+        }
+
+        self.pid.set(child.pid);
+        self.ppid.set(child.ppid);
+        self.sig_mask.set(child.sig_mask);
+
+        {
+            let b = self.core.backend_mut();
+            b.context_restore(child.context.as_ref())?;
+            match arch {
+                Arch::Arm64 => {
+                    b.reg_write(Arm64Reg::X0 as u32, 0)?;
+                    if child.child_sp != 0 {
+                        b.reg_write(Arm64Reg::SP as u32, child.child_sp)?;
+                    }
+                    if child.tls != 0 {
+                        b.reg_write(Arm64Reg::TpidrEl0 as u32, child.tls)?;
+                    }
+                }
+                Arch::Arm32 => {
+                    b.reg_write(ArmReg::R0 as u32, 0)?;
+                    if child.child_sp != 0 {
+                        b.reg_write(ArmReg::SP as u32, child.child_sp)?;
+                    }
+                    if child.tls != 0 {
+                        b.reg_write(ArmReg::C13C0_3 as u32, child.tls)?;
+                    }
+                }
+            }
+        }
+
+        let child_res = self.core.emulate(child.resume_pc, self.lr_stop_addr);
+        let exit_code = match child_res {
+            Ok(v) => v as i32,
+            Err(UnidbgError::StopEmulator(code)) => code as i32,
+            Err(_) => -1,
+        };
+
+        if child.clear_child_tid != 0 {
+            let _ = self.core.backend_mut().mem_write(child.clear_child_tid, &0u32.to_le_bytes());
+        }
+        let _ = self.sync_shared_mappings();
+
+        if let Some(ref mut fds) = swapped_fds {
+            self.fs.borrow_mut().swap_fds(fds);
+        }
+        if let Some(ref img) = parent_img {
+            let (b, m) = self.core.parts_mut();
+            m.restore_process_image(b, img, &shared)?;
+        }
+        self.core.backend_mut().context_restore(p_ctx.as_ref())?;
+        self.pid.set(parent_pid);
+        self.ppid.set(parent_ppid);
+        self.sig_mask.set(parent_mask);
+
+        self.child_statuses.borrow_mut().insert(child.pid, Some(exit_code));
+        Ok(exit_code)
+    }
+
+    /// Execute any queued forked child processes to completion.
+    pub fn run_pending_forks(&mut self) -> Result<usize> {
+        let mut ran = 0;
+        loop {
+            let next = {
+                let mut q = self.pending_forks.borrow_mut();
+                if q.is_empty() { None } else { Some(q.remove(0)) }
+            };
+            let Some(child) = next else {
+                break;
+            };
+            self.run_forked_child_to_completion(child)?;
+            ran += 1;
+        }
+        Ok(ran)
+    }
+
+    fn emulate_with_forks(&mut self, begin: u64, until: u64) -> Result<u64> {
+        let mut pc = begin;
+        let arch = self.core.arch();
+        loop {
+            match self.core.emulate(pc, until) {
+                Err(UnidbgError::StopEmulator(WAIT_MAGIC_STOP)) => {
+                    let wait_req = self.pending_wait.borrow_mut().take();
+                    let Some(TaskWait::WaitChild { target_pid, wstatus_addr, .. }) = wait_req else {
+                        return Err(UnidbgError::StopEmulator(WAIT_MAGIC_STOP));
+                    };
+
+                    let resume_pc = match arch {
+                        Arch::Arm64 => self.core.backend().reg_read(Arm64Reg::PC as u32)?,
+                        Arch::Arm32 => {
+                            let p = self.core.backend().reg_read(ArmReg::PC as u32)?;
+                            let cpsr = self.core.backend().reg_read(ArmReg::CPSR as u32).unwrap_or(0);
+                            if (cpsr & (1 << 5)) != 0 { p | 1 } else { p }
+                        }
+                    };
+
+                    // Pick matching pending child or drain queued children
+                    let child_idx = {
+                        let q = self.pending_forks.borrow();
+                        q.iter().position(|c| target_pid <= 0 || c.pid as i64 == target_pid)
+                    };
+                    if let Some(idx) = child_idx {
+                        let child = self.pending_forks.borrow_mut().remove(idx);
+                        let cpid = child.pid;
+                        let exit_code = self.run_forked_child_to_completion(child)?;
+                        self.child_statuses.borrow_mut().remove(&cpid);
+                        if wstatus_addr != 0 {
+                            let wstatus = ((exit_code & 0xff) << 8) as i32;
+                            self.core.backend_mut().mem_write(wstatus_addr, &wstatus.to_le_bytes())?;
+                        }
+                        let ret_reg = match arch {
+                            Arch::Arm64 => Arm64Reg::X0 as u32,
+                            Arch::Arm32 => ArmReg::R0 as u32,
+                        };
+                        self.core.backend_mut().reg_write(ret_reg, cpid as u64)?;
+                        pc = resume_pc;
+                        continue;
+                    }
+                    return Ok(u64::MAX - 9); // -ECHILD
+                }
+                other => return other,
+            }
+        }
+    }
+
+    pub fn sdk(&self) -> u32 {
+        self.sdk
+    }
+
+    pub fn auxv_bytes(&self) -> Vec<u8> {
+        self.auxv.to_bytes()
     }
 
     pub fn core(&self) -> &EmulatorCore {

@@ -2,15 +2,16 @@ pub mod arm32;
 pub mod arm64;
 
 use crate::fs::{DirectoryFileIO, LinuxFileSystem};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
-use unidbg_api::arm::backend::{Arm64Reg, ArmReg, Backend, MemoryPerm};
+use unidbg_api::arm::backend::{Arm64Reg, ArmReg, Backend, BackendContext, MemoryPerm};
 use unidbg_api::arm::Arch;
+use unidbg_api::debugger::HardwareDebugController;
 use unidbg_api::error::{Result, UnidbgError};
-use unidbg_api::file::FileSystem;
-use unidbg_api::memory::{Memory, MemoryManager};
+use unidbg_api::file::{FileIO, FileSystem};
+use unidbg_api::memory::{align_up, Memory, MemoryManager, ProcessMemoryImage, PAGE_SIZE};
 use unidbg_api::pointer::UnidbgPointer;
 use unidbg_api::signal::SigSet;
 use unidbg_api::spi::SyscallHandler;
@@ -27,14 +28,84 @@ pub enum TaskWait {
         wake_at: Instant,
         resume_x0: Option<u64>,
     },
+    WaitChild {
+        target_pid: i64,
+        wstatus_addr: u64,
+        options: i32,
+    },
 }
 
 const PROT_READ: u64 = 1;
 const PROT_WRITE: u64 = 2;
 const PROT_EXEC: u64 = 4;
+const MAP_SHARED: u64 = 0x01;
 const MAP_FIXED: u64 = 0x10;
 const MAP_ANONYMOUS: u64 = 0x20;
+const MAP_FIXED_NOREPLACE: u64 = 0x10_0000;
+const FIONREAD: u64 = 0x541B;
+const MADV_DONTNEED: i32 = 4;
 const AT_FDCWD: i32 = -100;
+
+/// Active `MAP_SHARED` region tracking file-backed sync and cross-process visibility.
+pub struct SharedMapping {
+    pub base: u64,
+    pub size: usize,
+    pub file_offset: u64,
+    pub writable: bool,
+    pub io: Option<Box<dyn FileIO>>,
+    pub last_synced: Vec<u8>,
+}
+
+impl SharedMapping {
+    pub fn sync_to_file(&mut self, backend: &dyn Backend) -> Result<()> {
+        let Some(io) = self.io.as_mut() else {
+            return Ok(());
+        };
+        if !self.writable {
+            return Ok(());
+        }
+        let mut mem = vec![0u8; self.size];
+        if backend.mem_read(self.base, &mut mem).is_err() {
+            return Ok(());
+        }
+        let max_len = match io.file_len()? {
+            Some(flen) => flen.saturating_sub(self.file_offset).min(self.size as u64) as usize,
+            None => self.size,
+        };
+        let mut i = 0;
+        while i < max_len {
+            while i < max_len && mem[i] == self.last_synced[i] {
+                i += 1;
+            }
+            if i >= max_len {
+                break;
+            }
+            let start = i;
+            while i < max_len && mem[i] != self.last_synced[i] {
+                i += 1;
+            }
+            io.write_at(self.file_offset + start as u64, &mem[start..i])?;
+        }
+        self.last_synced = mem;
+        Ok(())
+    }
+}
+
+/// Forked/vforked child process state queued for cooperative execution.
+pub struct ForkedChild {
+    pub pid: u32,
+    pub ppid: u32,
+    pub is_vfork: bool,
+    pub resume_pc: u64,
+    pub child_sp: u64,
+    pub tls: u64,
+    pub ctid: u64,
+    pub clear_child_tid: u64,
+    pub context: Box<dyn BackendContext>,
+    pub memory_image: Option<ProcessMemoryImage>,
+    pub fds: Option<HashMap<i32, Box<dyn FileIO>>>,
+    pub sig_mask: SigSet,
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct SigAction {
@@ -58,17 +129,22 @@ pub struct ClonedThread {
 pub struct AndroidSyscallHandler {
     arch: Arch,
     fs: Rc<RefCell<LinuxFileSystem>>,
-    pid: u32,
-    tid: u32,
+    pub(crate) pid: Rc<Cell<u32>>,
+    pub(crate) ppid: Rc<Cell<u32>>,
+    pub(crate) tid: u32,
     pub(crate) pending_threads: Rc<RefCell<Vec<ClonedThread>>>,
     pub(crate) in_spawned_thread: Rc<RefCell<bool>>,
     pub(crate) pending_wait: Rc<RefCell<Option<TaskWait>>>,
     pub(crate) futex_wakes: Rc<RefCell<HashMap<u64, u32>>>,
     pub(crate) thread_deadline: Rc<RefCell<Option<Instant>>>,
+    pub(crate) pending_forks: Rc<RefCell<Vec<ForkedChild>>>,
+    pub(crate) child_statuses: Rc<RefCell<HashMap<u32, Option<i32>>>>,
+    pub(crate) shared_mappings: Rc<RefCell<Vec<SharedMapping>>>,
+    pub(crate) hw_debug: Option<Rc<RefCell<HardwareDebugController>>>,
     dir_eof_fds: HashSet<i32>,
     dumpable: i64,
     no_new_privs: bool,
-    pub(crate) sig_mask: SigSet,
+    pub(crate) sig_mask: Rc<Cell<SigSet>>,
     pub(crate) sig_actions: HashMap<i32, SigAction>,
 }
 
@@ -118,19 +194,47 @@ impl AndroidSyscallHandler {
         Self {
             arch,
             fs,
-            pid,
+            pid: Rc::new(Cell::new(pid)),
+            ppid: Rc::new(Cell::new(pid)),
             tid: pid,
             pending_threads,
             in_spawned_thread,
             pending_wait,
             futex_wakes,
             thread_deadline,
+            pending_forks: Rc::new(RefCell::new(Vec::new())),
+            child_statuses: Rc::new(RefCell::new(HashMap::new())),
+            shared_mappings: Rc::new(RefCell::new(Vec::new())),
+            hw_debug: None,
             dir_eof_fds: HashSet::new(),
             dumpable: 1,
             no_new_privs: false,
-            sig_mask: SigSet::default(),
+            sig_mask: Rc::new(Cell::new(SigSet::default())),
             sig_actions: HashMap::new(),
         }
+    }
+
+    pub fn with_signal_mask(mut self, sig_mask: Rc<Cell<SigSet>>) -> Self {
+        self.sig_mask = sig_mask;
+        self
+    }
+
+    pub fn with_process_state(
+        mut self,
+        pid: Rc<Cell<u32>>,
+        ppid: Rc<Cell<u32>>,
+        pending_forks: Rc<RefCell<Vec<ForkedChild>>>,
+        child_statuses: Rc<RefCell<HashMap<u32, Option<i32>>>>,
+        shared_mappings: Rc<RefCell<Vec<SharedMapping>>>,
+        hw_debug: Option<Rc<RefCell<HardwareDebugController>>>,
+    ) -> Self {
+        self.pid = pid;
+        self.ppid = ppid;
+        self.pending_forks = pending_forks;
+        self.child_statuses = child_statuses;
+        self.shared_mappings = shared_mappings;
+        self.hw_debug = hw_debug;
+        self
     }
 
     fn ptr_size(&self) -> usize {
@@ -196,6 +300,59 @@ impl AndroidSyscallHandler {
         Ok(fd as i64)
     }
 
+    pub(crate) fn sys_faccessat(
+        &mut self,
+        backend: &dyn Backend,
+        dirfd: i32,
+        path_addr: u64,
+        mode: u32,
+    ) -> Result<i64> {
+        if path_addr == 0 {
+            return Ok(-14); // -EFAULT
+        }
+        let path = UnidbgPointer::new(path_addr, self.ptr_size()).read_cstr(backend)?;
+        if !path.starts_with('/') && dirfd != AT_FDCWD {
+            return Ok(-9); // -EBADF
+        }
+        if matches!(
+            path.as_str(),
+            "/dev/urandom"
+                | "/dev/random"
+                | "/dev/null"
+                | "/dev/zero"
+                | "/proc/self/maps"
+                | "/proc/self/auxv"
+                | "/proc/self/environ"
+                | "/proc/self/cmdline"
+                | "/proc/cpuinfo"
+                | "/proc/meminfo"
+        ) {
+            return Ok(if (mode & 2) != 0 && path.starts_with("/proc/") {
+                -13 // -EACCES
+            } else {
+                0
+            });
+        }
+        let fs = self.fs.borrow();
+        if fs.root_dir().is_none() {
+            return Ok(-2); // -ENOENT
+        }
+        let Some(host) = fs.contained_path(&path) else {
+            return Ok(-13); // -EACCES
+        };
+        if !host.exists() {
+            return Ok(-2); // -ENOENT
+        }
+        if (mode & 2 /* W_OK */) != 0 && host.is_file() {
+            if let Ok(meta) = std::fs::metadata(&host) {
+                if meta.permissions().readonly() {
+                    return Ok(-13); // -EACCES
+                }
+            }
+        }
+        Ok(0)
+    }
+
     pub(crate) fn sys_close(&mut self, fd: i32) -> Result<i64> {
         self.dir_eof_fds.remove(&fd);
         self.fs.borrow_mut().close(fd)?;
@@ -258,25 +415,81 @@ impl AndroidSyscallHandler {
         fd: i32,
         offset: u64,
     ) -> Result<i64> {
-        let fixed = (flags & MAP_FIXED) != 0;
-        let mapped = memory.mmap_with_flags(backend, addr, len, Self::prot_to_perm(prot), fixed)?;
+        if len == 0 || (offset & (PAGE_SIZE as u64 - 1)) != 0 {
+            return Ok(-22); // -EINVAL
+        }
+        let perm = Self::prot_to_perm(prot);
+        let mapped = if (flags & MAP_FIXED_NOREPLACE) != 0 {
+            if addr == 0 || (addr & (PAGE_SIZE as u64 - 1)) != 0 {
+                return Ok(-22); // -EINVAL
+            }
+            match memory.try_mmap_noreplace(backend, addr, len, perm)? {
+                Some(m) => m,
+                None => return Ok(-17), // -EEXIST
+            }
+        } else {
+            let fixed = (flags & MAP_FIXED) != 0;
+            if fixed && (addr & (PAGE_SIZE as u64 - 1)) != 0 {
+                return Ok(-22); // -EINVAL
+            }
+            memory.mmap_with_flags(backend, addr, len, perm, fixed)?
+        };
         let is_anon = (flags & MAP_ANONYMOUS) != 0 || fd < 0;
+        let aligned_len = align_up(len as u64, PAGE_SIZE as u64) as usize;
+        let is_shared = (flags & MAP_SHARED) != 0;
+        let mut shared_io: Option<Box<dyn FileIO>> = None;
+        let mut init_snapshot = if is_shared { vec![0u8; aligned_len] } else { Vec::new() };
         if !is_anon {
             let mut fs = self.fs.borrow_mut();
             if let Some(io) = fs.get(fd) {
-                let saved = io.lseek(0, 1).unwrap_or(0);
-                let _ = io.lseek(offset as i64, 0);
                 let mut buf = vec![0u8; len];
-                let n = io.read(&mut buf)?;
+                let n = io.read_at(offset, &mut buf)?;
                 if n > 0 {
                     backend.mem_write(mapped, &buf[..n])?;
+                    if is_shared {
+                        init_snapshot[..n].copy_from_slice(&buf[..n]);
+                    }
                 }
-                if saved >= 0 {
-                    let _ = io.lseek(saved, 0);
+                if is_shared {
+                    shared_io = io.dup_handle();
                 }
             }
         }
+        if is_shared {
+            self.shared_mappings.borrow_mut().push(SharedMapping {
+                base: mapped,
+                size: aligned_len,
+                file_offset: offset,
+                writable: (prot & PROT_WRITE) != 0,
+                io: shared_io,
+                last_synced: init_snapshot,
+            });
+        }
         Ok(mapped as i64)
+    }
+
+    pub(crate) fn sys_msync(&mut self, backend: &dyn Backend, addr: u64, len: usize, flags: i32) -> Result<i64> {
+        const MS_ASYNC: i32 = 1;
+        const MS_INVALIDATE: i32 = 2;
+        const MS_SYNC: i32 = 4;
+        if (addr & (PAGE_SIZE as u64 - 1)) != 0 || (flags & !(MS_ASYNC | MS_INVALIDATE | MS_SYNC)) != 0 {
+            return Ok(-22); // -EINVAL
+        }
+        if (flags & (MS_ASYNC | MS_SYNC)) == (MS_ASYNC | MS_SYNC) {
+            return Ok(-22);
+        }
+        if len == 0 {
+            return Ok(0);
+        }
+        let end = addr.saturating_add(align_up(len as u64, PAGE_SIZE as u64));
+        let mut mappings = self.shared_mappings.borrow_mut();
+        for m in mappings.iter_mut() {
+            let m_end = m.base + m.size as u64;
+            if addr < m_end && m.base < end {
+                m.sync_to_file(backend)?;
+            }
+        }
+        Ok(0)
     }
 
     pub(crate) fn sys_mremap(
@@ -289,10 +502,30 @@ impl AndroidSyscallHandler {
         flags: u64,
         new_addr: u64,
     ) -> Result<i64> {
-        if old_size == 0 || new_size == 0 {
+        const MREMAP_MAYMOVE: u64 = 1;
+        const MREMAP_FIXED: u64 = 2;
+        const MREMAP_DONTUNMAP: u64 = 4;
+
+        if old_size == 0 || new_size == 0 || (old_addr & (PAGE_SIZE as u64 - 1)) != 0 {
             return Ok(-22); // -EINVAL
         }
-        const MREMAP_FIXED: u64 = 2;
+        if (flags & MREMAP_FIXED) != 0 && (flags & MREMAP_MAYMOVE) == 0 {
+            return Ok(-22); // -EINVAL
+        }
+        if (flags & MREMAP_DONTUNMAP) != 0 && ((flags & MREMAP_MAYMOVE) == 0 || old_size != new_size) {
+            return Ok(-22); // -EINVAL
+        }
+        if (flags & MREMAP_FIXED) != 0 {
+            if (new_addr & (PAGE_SIZE as u64 - 1)) != 0 {
+                return Ok(-22); // -EINVAL
+            }
+            let old_end = old_addr.saturating_add(old_size as u64);
+            let new_end = new_addr.saturating_add(new_size as u64);
+            if new_addr < old_end && old_addr < new_end {
+                return Ok(-22); // -EINVAL: overlapping fixed ranges
+            }
+        }
+
         let mut old_data = vec![0u8; old_size];
         if backend.mem_read(old_addr, &mut old_data).is_err() {
             return Ok(-14); // -EFAULT
@@ -303,7 +536,25 @@ impl AndroidSyscallHandler {
             .find(|m| old_addr >= m.base && old_addr < m.base + m.size as u64)
             .map(|m| m.perm)
             .unwrap_or(MemoryPerm::READ | MemoryPerm::WRITE);
-        memory.munmap(backend, old_addr, old_size)?;
+
+        // Try in-place grow/shrink when neither MREMAP_FIXED nor MREMAP_DONTUNMAP is requested
+        if (flags & (MREMAP_FIXED | MREMAP_DONTUNMAP)) == 0 {
+            let aligned_old = align_up(old_size as u64, PAGE_SIZE as u64) as usize;
+            let aligned_new = align_up(new_size as u64, PAGE_SIZE as u64) as usize;
+            if aligned_new <= aligned_old {
+                if aligned_old > aligned_new {
+                    memory.munmap(backend, old_addr + aligned_new as u64, aligned_old - aligned_new)?;
+                }
+                return Ok(old_addr as i64);
+            }
+            if memory.try_grow_in_place(backend, old_addr, aligned_old, aligned_new, perm)? {
+                return Ok(old_addr as i64);
+            }
+            if (flags & MREMAP_MAYMOVE) == 0 {
+                return Ok(-12); // -ENOMEM
+            }
+        }
+
         let target = if (flags & MREMAP_FIXED) != 0 {
             memory.mmap_with_flags(backend, new_addr, new_size, perm, true)?
         } else {
@@ -311,7 +562,59 @@ impl AndroidSyscallHandler {
         };
         let copy_len = old_size.min(new_size);
         backend.mem_write(target, &old_data[..copy_len])?;
+
+        if (flags & MREMAP_DONTUNMAP) != 0 {
+            let zeros = vec![0u8; old_size];
+            let _ = backend.mem_write(old_addr, &zeros);
+        } else {
+            memory.munmap(backend, old_addr, old_size)?;
+        }
         Ok(target as i64)
+    }
+
+    pub(crate) fn sys_madvise(
+        &self,
+        backend: &mut dyn Backend,
+        memory: &MemoryManager,
+        addr: u64,
+        len: usize,
+        advice: i32,
+    ) -> Result<i64> {
+        if (addr & (PAGE_SIZE as u64 - 1)) != 0 {
+            return Ok(-22); // -EINVAL
+        }
+        if len == 0 {
+            return Ok(0);
+        }
+        if advice == MADV_DONTNEED {
+            let aligned_len = align_up(len as u64, PAGE_SIZE as u64) as usize;
+            let end = addr.saturating_add(aligned_len as u64);
+            for map in memory.memory_maps() {
+                let s = map.base.max(addr);
+                let e = (map.base + map.size as u64).min(end);
+                if s < e && map.perm.contains(MemoryPerm::WRITE) {
+                    let zeros = vec![0u8; (e - s) as usize];
+                    let _ = backend.mem_write(s, &zeros);
+                }
+            }
+        }
+        Ok(0)
+    }
+
+    pub(crate) fn sys_ioctl(&mut self, backend: &mut dyn Backend, fd: i32, req: u64, arg: u64) -> Result<i64> {
+        if req == FIONREAD {
+            let mut fs = self.fs.borrow_mut();
+            let Some(io) = fs.get(fd) else {
+                return Ok(-9); // -EBADF
+            };
+            if let Some(avail) = io.available()? {
+                if arg != 0 {
+                    backend.mem_write(arg, &avail.to_le_bytes())?;
+                }
+                return Ok(0);
+            }
+        }
+        Ok(-25) // -ENOTTY
     }
 
     pub(crate) fn sys_writev(&mut self, backend: &dyn Backend, fd: i32, iov_addr: u64, iovcnt: usize) -> Result<i64> {
@@ -511,28 +814,56 @@ impl AndroidSyscallHandler {
 
     pub(crate) fn sys_rt_sigprocmask(&mut self, backend: &mut dyn Backend, how: i32, set_addr: u64, oldset_addr: u64) -> Result<i64> {
         if oldset_addr != 0 {
-            backend.mem_write(oldset_addr, &self.sig_mask.0.to_le_bytes())?;
+            backend.mem_write(oldset_addr, &self.sig_mask.get().0.to_le_bytes())?;
         }
         if set_addr != 0 {
             let mut b = [0u8; 8];
             backend.mem_read(set_addr, &mut b)?;
             let mask = u64::from_le_bytes(b);
+            let mut cur = self.sig_mask.get();
             match how {
-                0 => self.sig_mask.0 |= mask,  // SIG_BLOCK
-                1 => self.sig_mask.0 &= !mask, // SIG_UNBLOCK
-                2 => self.sig_mask.0 = mask,   // SIG_SETMASK
+                0 => cur.0 |= mask,  // SIG_BLOCK
+                1 => cur.0 &= !mask, // SIG_UNBLOCK
+                2 => cur.0 = mask,   // SIG_SETMASK
                 _ => {}
             }
+            self.sig_mask.set(cur);
         }
         Ok(0)
     }
 
     pub(crate) fn sys_mprotect(&mut self, backend: &mut dyn Backend, memory: &mut MemoryManager, addr: u64, len: usize, prot: u64) -> Result<i64> {
+        if (addr & (PAGE_SIZE as u64 - 1)) != 0 {
+            return Ok(-22); // -EINVAL
+        }
+        if len == 0 {
+            return Ok(0);
+        }
         memory.mprotect(backend, addr, len, Self::prot_to_perm(prot))?;
         Ok(0)
     }
 
     pub(crate) fn sys_munmap(&mut self, backend: &mut dyn Backend, memory: &mut MemoryManager, addr: u64, len: usize) -> Result<i64> {
+        if len == 0 || (addr & (PAGE_SIZE as u64 - 1)) != 0 {
+            return Ok(-22); // -EINVAL
+        }
+        let aligned_len = align_up(len as u64, PAGE_SIZE as u64) as usize;
+        let end = addr.saturating_add(aligned_len as u64);
+        {
+            let mut mappings = self.shared_mappings.borrow_mut();
+            let mut i = 0;
+            while i < mappings.len() {
+                let m_end = mappings[i].base + mappings[i].size as u64;
+                if addr < m_end && mappings[i].base < end {
+                    mappings[i].sync_to_file(backend)?;
+                    if addr <= mappings[i].base && end >= m_end {
+                        mappings.swap_remove(i);
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+        }
         memory.munmap(backend, addr, len)?;
         Ok(0)
     }
@@ -893,6 +1224,167 @@ impl AndroidSyscallHandler {
         Err(UnidbgError::StopEmulator(WAIT_MAGIC_STOP))
     }
 
+    pub(crate) fn sys_ptrace(
+        &mut self,
+        backend: &mut dyn Backend,
+        req: u64,
+        _pid: u64,
+        addr: u64,
+        data: u64,
+    ) -> Result<i64> {
+        const PTRACE_GETREGSET: u64 = 0x4204;
+        const PTRACE_SETREGSET: u64 = 0x4205;
+        const NT_ARM_HW_BREAK: u64 = 0x402;
+        const NT_ARM_HW_WATCH: u64 = 0x403;
+
+        if req != PTRACE_GETREGSET && req != PTRACE_SETREGSET {
+            return Ok(-3); // -ESRCH / unsupported ptrace request
+        }
+        if addr != NT_ARM_HW_BREAK && addr != NT_ARM_HW_WATCH {
+            return Ok(-22); // -EINVAL
+        }
+        let Some(hw_rc) = self.hw_debug.as_ref() else {
+            return Ok(-38); // -ENOSYS
+        };
+        if data == 0 {
+            return Ok(-14); // -EFAULT
+        }
+        let ptr_sz = self.ptr_size();
+        let (iov_base, iov_len) = if ptr_sz == 8 {
+            let mut b = [0u8; 16];
+            backend.mem_read(data, &mut b)?;
+            (
+                u64::from_le_bytes(b[0..8].try_into().unwrap()),
+                u64::from_le_bytes(b[8..16].try_into().unwrap()) as usize,
+            )
+        } else {
+            let mut b = [0u8; 8];
+            backend.mem_read(data, &mut b)?;
+            (
+                u32::from_le_bytes(b[0..4].try_into().unwrap()) as u64,
+                u32::from_le_bytes(b[4..8].try_into().unwrap()) as usize,
+            )
+        };
+        if iov_base == 0 {
+            return Ok(-14);
+        }
+        let is_watch = addr == NT_ARM_HW_WATCH;
+        let mut ctrl = hw_rc.borrow_mut();
+        if req == PTRACE_GETREGSET {
+            let raw = ctrl.registers().to_user_hwdebug_state(is_watch);
+            let n = iov_len.min(raw.len());
+            backend.mem_write(iov_base, &raw[..n])?;
+            if ptr_sz == 8 {
+                backend.mem_write(data + 8, &(n as u64).to_le_bytes())?;
+            } else {
+                backend.mem_write(data + 4, &(n as u32).to_le_bytes())?;
+            }
+            return Ok(0);
+        }
+        let n = iov_len.min(264);
+        let mut buf = vec![0u8; n];
+        backend.mem_read(iov_base, &mut buf)?;
+        ctrl.registers_mut().apply_user_hwdebug_state(is_watch, &buf);
+        ctrl.sync_hooks(backend)?;
+        Ok(0)
+    }
+
+    pub(crate) fn spawn_forked_child(
+        &mut self,
+        backend: &dyn Backend,
+        memory: &MemoryManager,
+        is_vfork: bool,
+        child_sp: u64,
+        tls: u64,
+        ctid: u64,
+        clear_child_tid: u64,
+    ) -> Result<u32> {
+        let new_pid = self.next_tid();
+        let mut ctx = backend.context_alloc()?;
+        backend.context_save(ctx.as_mut())?;
+        let resume_pc = match self.arch {
+            Arch::Arm64 => backend.reg_read(Arm64Reg::PC as u32)?,
+            Arch::Arm32 => {
+                let pc = backend.reg_read(ArmReg::PC as u32)?;
+                let cpsr = backend.reg_read(ArmReg::CPSR as u32).unwrap_or(0);
+                if (cpsr & (1 << 5)) != 0 { pc | 1 } else { pc }
+            }
+        };
+        let (memory_image, fds) = if is_vfork {
+            (None, None)
+        } else {
+            let shared_ranges: Vec<(u64, u64)> = self
+                .shared_mappings
+                .borrow()
+                .iter()
+                .map(|m| (m.base, m.base + m.size as u64))
+                .collect();
+            let img = memory.capture_process_image(backend, &shared_ranges)?;
+            let cloned_fds = self.fs.borrow().clone_fds();
+            (Some(img), Some(cloned_fds))
+        };
+        self.child_statuses.borrow_mut().insert(new_pid, None);
+        self.pending_forks.borrow_mut().push(ForkedChild {
+            pid: new_pid,
+            ppid: self.pid.get(),
+            is_vfork,
+            resume_pc,
+            child_sp,
+            tls,
+            ctid,
+            clear_child_tid,
+            context: ctx,
+            memory_image,
+            fds,
+            sig_mask: self.sig_mask.get(),
+        });
+        Ok(new_pid)
+    }
+
+    pub(crate) fn sys_wait4(
+        &mut self,
+        backend: &mut dyn Backend,
+        target_pid: i64,
+        wstatus_addr: u64,
+        options: i32,
+    ) -> Result<i64> {
+        const WNOHANG: i32 = 1;
+        let matches = |pid: u32| -> bool {
+            target_pid == -1 || target_pid == 0 || target_pid == pid as i64
+        };
+        let reaped = {
+            let mut statuses = self.child_statuses.borrow_mut();
+            let exited_pid = statuses
+                .iter()
+                .find(|(&pid, st)| matches(pid) && st.is_some())
+                .map(|(&pid, st)| (pid, st.unwrap()));
+            if let Some((pid, code)) = exited_pid {
+                statuses.remove(&pid);
+                Some((pid, code))
+            } else if !statuses.keys().any(|&pid| matches(pid)) {
+                return Ok(-10); // -ECHILD
+            } else {
+                None
+            }
+        };
+        if let Some((pid, code)) = reaped {
+            if wstatus_addr != 0 {
+                let wstatus = ((code & 0xff) << 8) as i32;
+                backend.mem_write(wstatus_addr, &wstatus.to_le_bytes())?;
+            }
+            return Ok(pid as i64);
+        }
+        if (options & WNOHANG) != 0 {
+            return Ok(0);
+        }
+        *self.pending_wait.borrow_mut() = Some(TaskWait::WaitChild {
+            target_pid,
+            wstatus_addr,
+            options,
+        });
+        Err(UnidbgError::StopEmulator(WAIT_MAGIC_STOP))
+    }
+
     pub(crate) fn sys_sched_yield(&mut self) -> Result<i64> {
         if *self.in_spawned_thread.borrow() {
             *self.pending_wait.borrow_mut() = Some(TaskWait::Sleep {
@@ -942,5 +1434,99 @@ impl SyscallHandler for AndroidSyscallHandler {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use unidbg_api::arm::ArmMode;
+    use unidbg_unicorn2::unicorn_backend::UnicornBackend;
+
+    #[test]
+    fn syscalls_munmap_mprotect_noreplace_mremap_madvise_and_fionread() {
+        let mut backend = UnicornBackend::new(Arch::Arm64, ArmMode::Arm64).unwrap();
+        let mut memory = MemoryManager::new(Arch::Arm64);
+        let fs = Rc::new(RefCell::new(LinuxFileSystem::new(None, "com.example.test")));
+        let mut h = AndroidSyscallHandler::new(Arch::Arm64, fs.clone(), 1234);
+
+        // 1. munmap / mprotect edge cases (#6fb21626)
+        let p = h.sys_mmap(&mut backend, &mut memory, 0, 0x2000, PROT_READ | PROT_WRITE, MAP_ANONYMOUS, -1, 0).unwrap() as u64;
+        assert_eq!(h.sys_munmap(&mut backend, &mut memory, p, 0).unwrap(), -22); // -EINVAL on len=0
+        assert_eq!(h.sys_munmap(&mut backend, &mut memory, p + 1, 0x1000).unwrap(), -22); // -EINVAL on unaligned
+        assert_eq!(h.sys_mprotect(&mut backend, &mut memory, p, 0, PROT_READ).unwrap(), 0); // no-op on len=0
+        assert_eq!(h.sys_mprotect(&mut backend, &mut memory, p + 8, 0, PROT_READ).unwrap(), -22); // -EINVAL on unaligned
+
+        // 2. MAP_FIXED_NOREPLACE returns -EEXIST (-17)
+        assert_eq!(
+            h.sys_mmap(&mut backend, &mut memory, p, 0x1000, PROT_READ, MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0).unwrap(),
+            -17
+        );
+
+        // 3. mremap MREMAP_DONTUNMAP preserves old mapping zeroed + copies to new mapping
+        backend.mem_write(p, b"hello_mremap").unwrap();
+        let p2 = h.sys_mremap(&mut backend, &mut memory, p, 0x2000, 0x2000, 1 | 4 /* MAYMOVE | DONTUNMAP */, 0).unwrap() as u64;
+        assert!(p2 != p);
+        let mut buf = [0u8; 12];
+        backend.mem_read(p2, &mut buf).unwrap();
+        assert_eq!(&buf, b"hello_mremap");
+        backend.mem_read(p, &mut buf).unwrap();
+        assert_eq!(&buf, &[0u8; 12]);
+
+        // 4. madvise(MADV_DONTNEED) zeroes pages
+        h.sys_madvise(&mut backend, &memory, p2, 0x1000, MADV_DONTNEED).unwrap();
+        backend.mem_read(p2, &mut buf).unwrap();
+        assert_eq!(&buf, &[0u8; 12]);
+
+        // 5. ioctl FIONREAD on pipe and unknown ioctl -> -ENOTTY (-25)
+        let (rfd, wfd) = fs.borrow_mut().create_pipe();
+        fs.borrow_mut().get(wfd).unwrap().write(b"abcde").unwrap();
+        let mut out_avail = [0u8; 4];
+        assert_eq!(h.sys_ioctl(&mut backend, rfd, FIONREAD, p).unwrap(), 0);
+        backend.mem_read(p, &mut out_avail).unwrap();
+        assert_eq!(i32::from_le_bytes(out_avail), 5);
+        assert_eq!(h.sys_ioctl(&mut backend, rfd, 0x1234, p).unwrap(), -25);
+    }
+
+    #[test]
+    fn stack_maps_mprotect_and_file_permissions_parity() {
+        let tmp = std::env::temp_dir().join(format!("unidbg_rs_perm_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let ro_file = tmp.join("ro.dex");
+        std::fs::write(&ro_file, b"dex").unwrap();
+        let mut perms = std::fs::metadata(&ro_file).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&ro_file, perms).unwrap();
+
+        let mut backend = UnicornBackend::new(Arch::Arm64, ArmMode::Arm64).unwrap();
+        let mut memory = MemoryManager::new(Arch::Arm64);
+        let sp = memory.allocate_stack(&mut backend, 0x4000).unwrap();
+        let stack_low = sp - 0x4000;
+        // Guest protects lowest stack page as read-only -> [stack] splits in /proc/self/maps
+        memory.mprotect(&mut backend, stack_low, 0x1000, MemoryPerm::READ).unwrap();
+
+        let fs = Rc::new(RefCell::new(LinuxFileSystem::new(Some(tmp.clone()), "com.example.perm")));
+        fs.borrow_mut().update_labeled_maps(memory.labeled_memory_maps());
+        let maps_text = String::from_utf8(fs.borrow().format_maps()).unwrap();
+        assert!(maps_text.contains("r--p 00000000 00:00 0  [stack]"));
+        assert!(maps_text.contains("rw-p 00000000 00:00 0  [stack]"));
+
+        // Write open & W_OK access on read-only file refused with -EACCES (-13)
+        let mut h = AndroidSyscallHandler::new(Arch::Arm64, fs.clone(), 1234);
+        let path_addr = memory.mmap(&mut backend, 0, 0x1000, MemoryPerm::READ | MemoryPerm::WRITE).unwrap();
+        backend.mem_write(path_addr, b"/ro.dex\0").unwrap();
+        assert_eq!(h.sys_openat(&backend, &memory, AT_FDCWD, path_addr, 0).unwrap() >= 3, true);
+        assert_eq!(h.sys_openat(&backend, &memory, AT_FDCWD, path_addr, 1 /* O_WRONLY */).unwrap(), -13);
+        assert_eq!(h.sys_faccessat(&backend, AT_FDCWD, path_addr, 4 /* R_OK */).unwrap(), 0);
+        assert_eq!(h.sys_faccessat(&backend, AT_FDCWD, path_addr, 2 /* W_OK */).unwrap(), -13);
+
+        backend.mem_write(path_addr, b"/missing.dex\0").unwrap();
+        assert_eq!(h.sys_faccessat(&backend, AT_FDCWD, path_addr, 0 /* F_OK */).unwrap(), -2);
+
+        let mut rw_perms = std::fs::metadata(&ro_file).unwrap().permissions();
+        rw_perms.set_readonly(false);
+        let _ = std::fs::set_permissions(&ro_file, rw_perms);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

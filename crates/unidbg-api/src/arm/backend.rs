@@ -99,6 +99,7 @@ pub enum MemAccessType {
 }
 
 pub type CodeHookFn = Box<dyn FnMut(u64, u32)>;
+pub type CodeStopHookFn = Box<dyn FnMut(u64, u32) -> bool>;
 pub type MemHookFn = Box<dyn FnMut(MemAccessType, u64, usize, i64) -> bool>;
 pub type IntrHookFn = Box<dyn FnMut(u32) -> bool>;
 
@@ -131,6 +132,16 @@ pub trait Backend {
     fn context_restore(&mut self, ctx: &dyn BackendContext) -> Result<()>;
 
     fn hook_add_code(&mut self, begin: u64, end: u64, cb: CodeHookFn) -> Result<HookId>;
+    /// Optional code hook returning `false` to immediately stop execution (used by hardware breakpoints).
+    fn hook_add_code_stop(&mut self, begin: u64, end: u64, mut cb: CodeStopHookFn) -> Result<HookId> {
+        self.hook_add_code(
+            begin,
+            end,
+            Box::new(move |addr, size| {
+                let _ = cb(addr, size);
+            }),
+        )
+    }
     fn hook_add_mem(&mut self, begin: u64, end: u64, cb: MemHookFn) -> Result<HookId>;
     fn hook_add_intr(&mut self, cb: IntrHookFn) -> Result<HookId>;
     fn hook_del(&mut self, id: HookId) -> Result<()>;

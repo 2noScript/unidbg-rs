@@ -1,13 +1,14 @@
 use crate::arm::backend::{Arm64Reg, ArmReg, Backend, HookId, MemoryPerm};
 use crate::arm::svc::ArmSvcMemory;
 use crate::arm::{Arch, ArmMode};
+use crate::debugger::{DebugRegisters, HardwareDebugController, WatchKind};
 use crate::error::{Result, UnidbgError};
 use crate::memory::{Memory, MemoryManager};
 use crate::spi::SyscallHandler;
 use crate::svc::{Svc, SvcResult};
 use crate::thread::UniThreadDispatcher;
 use crate::trace::{AssemblyCodeDumper, TraceMemoryHook};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 /// Target OS / ABI family.
@@ -53,6 +54,7 @@ pub struct EmulatorCore {
     svc_memory: ArmSvcMemory,
     thread_dispatcher: UniThreadDispatcher,
     syscall_handler: Option<Box<dyn SyscallHandler>>,
+    hw_debug: Rc<RefCell<HardwareDebugController>>,
     pending_intr: Rc<Cell<Option<u32>>>,
     intr_hook: Option<HookId>,
 }
@@ -86,9 +88,52 @@ impl EmulatorCore {
             svc_memory: ArmSvcMemory::new(arch, mode),
             thread_dispatcher: UniThreadDispatcher::new(),
             syscall_handler: None,
+            hw_debug: Rc::new(RefCell::new(HardwareDebugController::new())),
             pending_intr,
             intr_hook: Some(intr_hook),
         })
+    }
+
+    pub fn hw_debug_controller(&self) -> Rc<RefCell<HardwareDebugController>> {
+        self.hw_debug.clone()
+    }
+
+    pub fn debug_registers(&self) -> DebugRegisters {
+        self.hw_debug.borrow().registers().clone()
+    }
+
+    pub fn add_hw_breakpoint(&mut self, addr: u64) -> Result<Option<usize>> {
+        let mut ctrl = self.hw_debug.borrow_mut();
+        let slot = ctrl.registers_mut().enable_breakpoint(addr);
+        ctrl.sync_hooks(self.backend.as_mut())?;
+        Ok(slot)
+    }
+
+    pub fn remove_hw_breakpoint(&mut self, addr: u64) -> Result<bool> {
+        let mut ctrl = self.hw_debug.borrow_mut();
+        let removed = ctrl.registers_mut().disable_breakpoint(addr);
+        ctrl.sync_hooks(self.backend.as_mut())?;
+        Ok(removed)
+    }
+
+    pub fn add_watchpoint(&mut self, addr: u64, size: usize, kind: WatchKind) -> Result<Option<usize>> {
+        let mut ctrl = self.hw_debug.borrow_mut();
+        let slot = ctrl.registers_mut().enable_watchpoint(addr, size, kind);
+        ctrl.sync_hooks(self.backend.as_mut())?;
+        Ok(slot)
+    }
+
+    pub fn remove_watchpoint(&mut self, addr: u64) -> Result<bool> {
+        let mut ctrl = self.hw_debug.borrow_mut();
+        let removed = ctrl.registers_mut().disable_watchpoint(addr);
+        ctrl.sync_hooks(self.backend.as_mut())?;
+        Ok(removed)
+    }
+
+    pub fn apply_debug_registers(&mut self, regs: DebugRegisters) -> Result<()> {
+        let mut ctrl = self.hw_debug.borrow_mut();
+        *ctrl.registers_mut() = regs;
+        ctrl.sync_hooks(self.backend.as_mut())
     }
 
     pub fn set_syscall_handler(&mut self, handler: Box<dyn SyscallHandler>) {
@@ -253,7 +298,24 @@ impl Emulator for EmulatorCore {
         let mut pc = begin;
         loop {
             self.pending_intr.set(None);
-            self.backend.emu_start(pc, until, 0, 0)?;
+            let emu_res = self.backend.emu_start(pc, until, 0, 0);
+
+            if let Some(hit) = self.hw_debug.borrow_mut().take_hit() {
+                let cur_pc = if hit.pc != 0 {
+                    hit.pc
+                } else {
+                    self.backend.reg_read(self.pc_reg()).unwrap_or(0)
+                };
+                if let Some(access) = hit.access {
+                    return Err(UnidbgError::HardwareWatchpoint {
+                        addr: hit.addr,
+                        access,
+                        pc: cur_pc,
+                    });
+                }
+                return Err(UnidbgError::HardwareBreakpoint(hit.addr));
+            }
+            emu_res?;
 
             if let Some(intno) = self.pending_intr.take() {
                 let cur_pc = self.backend.reg_read(self.pc_reg())?;

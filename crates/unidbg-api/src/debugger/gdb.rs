@@ -1,6 +1,6 @@
 use crate::arm::backend::{Arm64Reg, ArmReg, Backend};
 use crate::arm::Arch;
-use crate::debugger::{Debugger, SimpleArmDebugger};
+use crate::debugger::{Debugger, SimpleArmDebugger, WatchKind};
 use crate::error::Result;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -117,6 +117,50 @@ impl GdbServer {
                 }
             }
         }
+        if let Some(rest) = pkt.strip_prefix("Z1,") {
+            if let Some((addr_s, _)) = rest.split_once(',') {
+                if let Ok(addr) = u64::from_str_radix(addr_s, 16) {
+                    let reply = if self.debugger.add_hw_breakpoint(addr).is_some() {
+                        "OK"
+                    } else {
+                        "E01"
+                    };
+                    return Ok((reply.to_string(), false));
+                }
+            }
+        }
+        if let Some(rest) = pkt.strip_prefix("z1,") {
+            if let Some((addr_s, _)) = rest.split_once(',') {
+                if let Ok(addr) = u64::from_str_radix(addr_s, 16) {
+                    self.debugger.del_hw_breakpoint(addr);
+                    return Ok(("OK".to_string(), false));
+                }
+            }
+        }
+        for (prefix, kind) in [("Z2,", WatchKind::Write), ("Z3,", WatchKind::Read), ("Z4,", WatchKind::ReadWrite)] {
+            if let Some(rest) = pkt.strip_prefix(prefix) {
+                if let Some((addr_s, len_s)) = rest.split_once(',') {
+                    if let (Ok(addr), Ok(len)) = (u64::from_str_radix(addr_s, 16), usize::from_str_radix(len_s, 16)) {
+                        let reply = if self.debugger.add_watchpoint(addr, len, kind).is_some() {
+                            "OK"
+                        } else {
+                            "E01"
+                        };
+                        return Ok((reply.to_string(), false));
+                    }
+                }
+            }
+        }
+        for prefix in ["z2,", "z3,", "z4,"] {
+            if let Some(rest) = pkt.strip_prefix(prefix) {
+                if let Some((addr_s, _)) = rest.split_once(',') {
+                    if let Ok(addr) = u64::from_str_radix(addr_s, 16) {
+                        self.debugger.del_watchpoint(addr);
+                        return Ok(("OK".to_string(), false));
+                    }
+                }
+            }
+        }
         if pkt == "s" {
             let pc_reg = match self.arch {
                 Arch::Arm64 => Arm64Reg::PC as u32,
@@ -222,6 +266,12 @@ mod tests {
 
         let r_bp = send_recv(&mut client, "Z0,10004,4");
         assert!(r_bp.contains("OK"));
+
+        let r_hwbp = send_recv(&mut client, "Z1,10008,4");
+        assert!(r_hwbp.contains("OK"));
+
+        let r_wp = send_recv(&mut client, "Z2,10000,4");
+        assert!(r_wp.contains("OK"));
 
         let _ = send_recv(&mut client, "k");
         server_thread.join().unwrap();

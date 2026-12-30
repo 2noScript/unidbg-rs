@@ -105,6 +105,21 @@ impl FileIO for SimpleFileIO {
         Ok(self.file.seek(pos)? as i64)
     }
 
+    fn available(&mut self) -> Result<Option<i32>> {
+        let cur = self.file.stream_position()?;
+        let end = self.file.seek(SeekFrom::End(0))?;
+        self.file.seek(SeekFrom::Start(cur))?;
+        let rem = (end as i64).saturating_sub(cur as i64);
+        Ok(Some(rem.clamp(i32::MIN as i64, i32::MAX as i64) as i32))
+    }
+
+    fn dup_handle(&self) -> Option<Box<dyn FileIO>> {
+        self.file
+            .try_clone()
+            .ok()
+            .map(|file| Box::new(SimpleFileIO { file }) as Box<dyn FileIO>)
+    }
+
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
     }
@@ -229,6 +244,17 @@ impl FileIO for PipeFileIO {
         Ok(-29) // -ESPIPE
     }
 
+    fn available(&mut self) -> Result<Option<i32>> {
+        Ok(Some(self.buf.borrow().len().min(i32::MAX as usize) as i32))
+    }
+
+    fn dup_handle(&self) -> Option<Box<dyn FileIO>> {
+        Some(Box::new(PipeFileIO {
+            buf: self.buf.clone(),
+            is_write_end: self.is_write_end,
+        }))
+    }
+
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
     }
@@ -306,6 +332,8 @@ pub struct LinuxFileSystem {
     pub stdout: StdBuffer,
     pub stderr: StdBuffer,
     maps_snapshot: Vec<(MemoryMap, Option<String>)>,
+    auxv_snapshot: Vec<u8>,
+    environ_snapshot: Vec<u8>,
     proc_name: String,
 }
 
@@ -325,8 +353,18 @@ impl LinuxFileSystem {
             stdout,
             stderr,
             maps_snapshot: Vec::new(),
+            auxv_snapshot: Vec::new(),
+            environ_snapshot: Vec::new(),
             proc_name: proc_name.into(),
         }
+    }
+
+    pub fn update_auxv(&mut self, bytes: Vec<u8>) {
+        self.auxv_snapshot = bytes;
+    }
+
+    pub fn update_environ(&mut self, bytes: Vec<u8>) {
+        self.environ_snapshot = bytes;
     }
 
     pub fn add_resolver(&mut self, resolver: Box<dyn IOResolver>) {
@@ -411,9 +449,12 @@ impl LinuxFileSystem {
         Some(host_path)
     }
     pub fn dup_fd(&mut self, oldfd: i32, newfd: Option<i32>) -> i32 {
-        if !self.fds.contains_key(&oldfd) {
+        let Some(old_io) = self.fds.get(&oldfd) else {
             return -9; // -EBADF
-        }
+        };
+        let dup_io = old_io
+            .dup_handle()
+            .unwrap_or_else(|| Box::new(NullZeroFileIO { is_zero: false }));
         if let Some(target) = newfd {
             if target < 0 {
                 return -9;
@@ -421,10 +462,31 @@ impl LinuxFileSystem {
             if target == oldfd {
                 return target;
             }
-            self.fds.insert(target, Box::new(NullZeroFileIO { is_zero: false }));
+            self.fds.insert(target, dup_io);
             return target;
         }
-        self.insert_fd(Box::new(NullZeroFileIO { is_zero: false }))
+        self.insert_fd(dup_io)
+    }
+
+    /// Snapshot/duplicate open file descriptors for a forked child process.
+    pub fn clone_fds(&self) -> HashMap<i32, Box<dyn FileIO>> {
+        let mut out = HashMap::new();
+        for (&fd, io) in &self.fds {
+            if fd == 0 {
+                out.insert(0, Box::new(SliceFileIO::new(Vec::new())) as Box<dyn FileIO>);
+            } else if fd == 1 {
+                out.insert(1, Box::new(StdOutIO::new(self.stdout.clone())) as Box<dyn FileIO>);
+            } else if fd == 2 {
+                out.insert(2, Box::new(StdOutIO::new(self.stderr.clone())) as Box<dyn FileIO>);
+            } else if let Some(cloned) = io.dup_handle() {
+                out.insert(fd, cloned);
+            }
+        }
+        out
+    }
+
+    pub fn swap_fds(&mut self, fds: &mut HashMap<i32, Box<dyn FileIO>>) {
+        std::mem::swap(&mut self.fds, fds);
     }
 
     pub fn proc_name(&self) -> &str {
@@ -454,6 +516,8 @@ impl FileSystem for LinuxFileSystem {
             "/dev/null" => Box::new(NullZeroFileIO { is_zero: false }),
             "/dev/zero" => Box::new(NullZeroFileIO { is_zero: true }),
             "/proc/self/maps" => Box::new(SliceFileIO::new(self.format_maps())),
+            "/proc/self/auxv" => Box::new(SliceFileIO::new(self.auxv_snapshot.clone())),
+            "/proc/self/environ" => Box::new(SliceFileIO::new(self.environ_snapshot.clone())),
             "/proc/self/cmdline" => {
                 let mut v = self.proc_name.as_bytes().to_vec();
                 v.push(0);
@@ -471,6 +535,14 @@ impl FileSystem for LinuxFileSystem {
                     let Some(host_path) = Self::resolve_contained_path(root, path) else {
                         return Ok(-13); // -EACCES
                     };
+                    let wants_write = (oflags & 3) != 0 || (oflags & 0o1000) != 0;
+                    if wants_write && host_path.is_file() {
+                        if let Ok(meta) = std::fs::metadata(&host_path) {
+                            if meta.permissions().readonly() {
+                                return Ok(-13); // -EACCES (non-root write on read-only file)
+                            }
+                        }
+                    }
                     if path.starts_with("/dev/log/") {
                         if let Some(parent) = host_path.parent() {
                             std::fs::create_dir_all(parent)?;

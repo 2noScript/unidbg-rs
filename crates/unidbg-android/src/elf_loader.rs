@@ -1,4 +1,5 @@
 use crate::module::LinuxModule;
+use crate::tls::ThreadLocals;
 use goblin::elf::dynamic::{DT_INIT, DT_INIT_ARRAY, DT_INIT_ARRAYSZ, DT_PREINIT_ARRAY, DT_PREINIT_ARRAYSZ};
 use goblin::elf::program_header::{PF_R, PF_W, PF_X, PT_DYNAMIC, PT_LOAD, PT_PHDR};
 use goblin::elf::reloc::{
@@ -7,8 +8,10 @@ use goblin::elf::reloc::{
     R_ARM_RELATIVE,
 };
 use goblin::elf::Elf;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use unidbg_api::arm::backend::{Backend, MemoryPerm};
 use unidbg_api::arm::Arch;
 use unidbg_api::error::{Result, UnidbgError};
@@ -17,6 +20,14 @@ use unidbg_api::spi::LibraryFile;
 
 const DT_RELR: u64 = 36;
 const DT_RELRSZ: u64 = 35;
+const PT_TLS: u32 = 7;
+const STT_TLS: u8 = 6;
+const STT_GNU_IFUNC: u8 = 10;
+const R_AARCH64_TLS_TPREL64: u32 = 1030;
+const R_AARCH64_TLSDESC: u32 = 1031;
+const R_ARM_TLS_DTPMOD32: u32 = 17;
+const R_ARM_TLS_DTPOFF32: u32 = 18;
+const R_ARM_TLS_TPOFF32: u32 = 19;
 
 /// ELF file backed by a host filesystem path.
 pub struct ElfLibraryFile {
@@ -50,25 +61,41 @@ impl LibraryFile for ElfLibraryFile {
     }
 
     fn resolve_library(&self, so_name: &str) -> Option<Box<dyn LibraryFile>> {
-        if let Some(parent) = self.path.parent() {
-            let sibling = parent.join(so_name);
-            if sibling.is_file() {
-                return Some(Box::new(ElfLibraryFile::new(
-                    sibling,
-                    self.search_dirs.clone(),
-                )));
+        // Prefer AndroidResolver search_dirs for core Bionic libraries so a device-dumped
+        // libc.so/libm.so/libdl.so sitting beside an app .so does not shadow the SDK runtime (#807).
+        let prefer_resolver = matches!(
+            so_name,
+            "libc.so" | "libm.so" | "libdl.so" | "liblog.so" | "libz.so" | "libstdc++.so"
+        );
+        let resolve_from_dirs = || {
+            for dir in &self.search_dirs {
+                let candidate = dir.join(so_name);
+                if candidate.is_file() {
+                    return Some(Box::new(ElfLibraryFile::new(
+                        candidate,
+                        self.search_dirs.clone(),
+                    )) as Box<dyn LibraryFile>);
+                }
             }
-        }
-        for dir in &self.search_dirs {
-            let candidate = dir.join(so_name);
-            if candidate.is_file() {
-                return Some(Box::new(ElfLibraryFile::new(
-                    candidate,
-                    self.search_dirs.clone(),
-                )));
+            None
+        };
+        let resolve_sibling = || {
+            if let Some(parent) = self.path.parent() {
+                let sibling = parent.join(so_name);
+                if sibling.is_file() {
+                    return Some(Box::new(ElfLibraryFile::new(
+                        sibling,
+                        self.search_dirs.clone(),
+                    )) as Box<dyn LibraryFile>);
+                }
             }
+            None
+        };
+        if prefer_resolver {
+            resolve_from_dirs().or_else(resolve_sibling)
+        } else {
+            resolve_sibling().or_else(resolve_from_dirs)
         }
-        None
     }
 }
 
@@ -85,9 +112,15 @@ struct UnresolvedReloc {
 pub struct AndroidElfLoader {
     arch: Arch,
     modules: Vec<LinuxModule>,
+    module_aliases: HashMap<String, String>,
     global_symbols: HashMap<String, (u64, bool)>,
+    tls_symbols: HashMap<String, (u32, u64)>,
+    ifunc_resolvers: std::collections::HashSet<u64>,
+    pending_ifunc_slots: Vec<(u64, u64, i64)>,
+    picked_ifuncs: HashMap<u64, u64>,
     hooked_symbols: HashMap<String, u64>,
     unresolved_relocs: Vec<UnresolvedReloc>,
+    tls_locals: Rc<RefCell<ThreadLocals>>,
 }
 
 impl AndroidElfLoader {
@@ -95,10 +128,53 @@ impl AndroidElfLoader {
         Self {
             arch,
             modules: Vec::new(),
+            module_aliases: HashMap::new(),
             global_symbols: HashMap::new(),
+            tls_symbols: HashMap::new(),
+            ifunc_resolvers: std::collections::HashSet::new(),
+            pending_ifunc_slots: Vec::new(),
+            picked_ifuncs: HashMap::new(),
             hooked_symbols: HashMap::new(),
             unresolved_relocs: Vec::new(),
+            tls_locals: Rc::new(RefCell::new(ThreadLocals::new(arch))),
         }
+    }
+
+    pub fn take_pending_ifunc_work(&mut self) -> (Vec<(u64, u64)>, Vec<(u64, u64, i64)>) {
+        let mut irels = Vec::new();
+        for m in &self.modules {
+            irels.extend(m.irelative_relocs.iter().copied());
+        }
+        let slots = std::mem::take(&mut self.pending_ifunc_slots);
+        (irels, slots)
+    }
+
+    pub fn cached_ifunc(&self, resolver: u64) -> Option<u64> {
+        self.picked_ifuncs.get(&resolver).copied()
+    }
+
+    pub fn record_picked_ifunc(&mut self, resolver: u64, picked: u64) {
+        self.picked_ifuncs.insert(resolver, picked);
+        for (addr, _) in self.global_symbols.values_mut() {
+            if *addr == resolver {
+                *addr = picked;
+            }
+        }
+        for m in &mut self.modules {
+            for addr in m.symbols.values_mut() {
+                if *addr == resolver {
+                    *addr = picked;
+                }
+            }
+        }
+    }
+
+    pub fn tls_locals(&self) -> &Rc<RefCell<ThreadLocals>> {
+        &self.tls_locals
+    }
+
+    pub fn register_module_alias(&mut self, alias: impl Into<String>, target: impl Into<String>) {
+        self.module_aliases.insert(alias.into(), target.into());
     }
 
     pub fn register_hook_symbol(&mut self, name: impl Into<String>, addr: u64) {
@@ -110,11 +186,14 @@ impl AndroidElfLoader {
     }
 
     pub fn find_module(&self, name: &str) -> Option<&LinuxModule> {
-        let base = Path::new(name)
+        let resolved = self.module_aliases.get(name).map(|s| s.as_str()).unwrap_or(name);
+        let base = Path::new(resolved)
             .file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or(name);
-        self.modules.iter().find(|m| m.name == name || m.name == base)
+            .unwrap_or(resolved);
+        self.modules
+            .iter()
+            .find(|m| m.name == name || m.name == resolved || m.name == base)
     }
 
     pub fn find_module_by_address(&self, addr: u64) -> Option<&LinuxModule> {
@@ -196,6 +275,18 @@ impl AndroidElfLoader {
         memory: &mut MemoryManager,
         load_needed: bool,
     ) -> Result<LinuxModule> {
+        self.load_at(file, backend, memory, load_needed, None)
+    }
+
+    /// Load an ELF file, optionally pinning its base address (`fixed_base`).
+    pub fn load_at(
+        &mut self,
+        file: &dyn LibraryFile,
+        backend: &mut dyn Backend,
+        memory: &mut MemoryManager,
+        load_needed: bool,
+        fixed_base: Option<u64>,
+    ) -> Result<LinuxModule> {
         if let Some(existing) = self.find_module(file.name()) {
             return Ok(existing.clone());
         }
@@ -244,9 +335,18 @@ impl AndroidElfLoader {
             }
         }
 
-        // Use fixed base for ET_EXEC (non-PIE) or auto-allocate via MemoryManager for ET_DYN
+        // Use fixed base when requested or for ET_EXEC (non-PIE); otherwise auto-allocate
         let is_pie_or_so = elf.header.e_type == goblin::elf::header::ET_DYN;
-        let load_bias = if is_pie_or_so {
+        let load_bias = if let Some(req_base) = fixed_base {
+            memory.mmap_with_flags(
+                backend,
+                req_base,
+                total_size,
+                MemoryPerm::READ | MemoryPerm::WRITE,
+                true,
+            )?;
+            req_base - aligned_min
+        } else if is_pie_or_so {
             let base = memory.mmap(backend, 0, total_size, MemoryPerm::READ | MemoryPerm::WRITE)?;
             base - aligned_min
         } else {
@@ -271,26 +371,52 @@ impl AndroidElfLoader {
             }
         }
 
+        // Register PT_TLS segment if present so TLS relocations can reference its ID & image
+        let cur_tls_seg = elf
+            .program_headers
+            .iter()
+            .find(|ph| ph.p_type == PT_TLS)
+            .map(|ph| {
+                let image_addr = ph.p_vaddr + load_bias;
+                self.tls_locals.borrow_mut().add_segment(
+                    false,
+                    image_addr,
+                    ph.p_filesz as usize,
+                    ph.p_memsz as usize,
+                    ph.p_align.max(1),
+                )
+            });
+
         // Collect exported symbols (strong STB_GLOBAL=1 overrides weak STB_WEAK=2)
         const STB_LOCAL: u8 = 0;
         const STB_WEAK: u8 = 2;
         let mut symbols = HashMap::new();
         for sym in &elf.dynsyms {
-            if sym.st_shndx != 0 && sym.st_value != 0 {
+            if sym.st_shndx != 0 {
                 if let Some(name) = elf.dynstrtab.get_at(sym.st_name) {
                     if !name.is_empty() {
-                        let addr = sym.st_value + load_bias;
-                        symbols.insert(name.to_string(), addr);
-                        if sym.st_bind() != STB_LOCAL {
-                            let is_weak = sym.st_bind() == STB_WEAK;
-                            match self.global_symbols.get_mut(name) {
-                                Some(existing) => {
-                                    if existing.1 && !is_weak {
-                                        *existing = (addr, false);
+                        if sym.st_type() == STT_TLS {
+                            if let Some(seg_id) = cur_tls_seg {
+                                self.tls_symbols.insert(name.to_string(), (seg_id, sym.st_value));
+                            }
+                        } else if sym.st_value != 0 {
+                            let addr = sym.st_value + load_bias;
+                            if sym.st_type() == STT_GNU_IFUNC {
+                                self.ifunc_resolvers.insert(addr);
+                            }
+                            let final_addr = self.picked_ifuncs.get(&addr).copied().unwrap_or(addr);
+                            symbols.insert(name.to_string(), final_addr);
+                            if sym.st_bind() != STB_LOCAL {
+                                let is_weak = sym.st_bind() == STB_WEAK;
+                                match self.global_symbols.get_mut(name) {
+                                    Some(existing) => {
+                                        if existing.1 && !is_weak {
+                                            *existing = (final_addr, false);
+                                        }
                                     }
-                                }
-                                None => {
-                                    self.global_symbols.insert(name.to_string(), (addr, is_weak));
+                                    None => {
+                                        self.global_symbols.insert(name.to_string(), (final_addr, is_weak));
+                                    }
                                 }
                             }
                         }
@@ -299,7 +425,7 @@ impl AndroidElfLoader {
             }
         }
         for sym in &elf.syms {
-            if sym.st_shndx != 0 && sym.st_value != 0 {
+            if sym.st_shndx != 0 && sym.st_value != 0 && sym.st_type() != STT_TLS {
                 if let Some(name) = elf.strtab.get_at(sym.st_name) {
                     if !name.is_empty() {
                         symbols.entry(name.to_string()).or_insert(sym.st_value + load_bias);
@@ -309,7 +435,8 @@ impl AndroidElfLoader {
         }
 
         // Process relocations (dynrelas, dynrels, pltrelocs) before setting final segment protections
-        let (plt_got, irelative_relocs) = self.apply_relocs(&elf, load_bias, &needed, file.name(), backend)?;
+        let (plt_got, irelative_relocs) =
+            self.apply_relocs(&elf, load_bias, &needed, file.name(), cur_tls_seg, backend)?;
 
         // Process DT_RELR if present
         self.apply_dt_relr(&elf, load_bias, backend)?;
@@ -415,6 +542,7 @@ impl AndroidElfLoader {
         load_bias: u64,
         needed: &[String],
         module_name: &str,
+        cur_tls_seg: Option<u32>,
         backend: &mut dyn Backend,
     ) -> Result<(HashMap<String, u64>, Vec<(u64, u64)>)> {
         let mut plt_got = HashMap::new();
@@ -468,8 +596,20 @@ impl AndroidElfLoader {
                 | (Arch::Arm64, R_AARCH64_JUMP_SLOT)
                 | (Arch::Arm64, R_AARCH64_ABS64) => {
                     if sym_addr != 0 {
-                        let val = (sym_addr as i64 + addend) as u64;
-                        self.write_ptr(backend, target, val)?;
+                        if self.ifunc_resolvers.contains(&sym_addr) {
+                            let resolved = self.picked_ifuncs.get(&sym_addr).copied();
+                            if let Some(picked) = resolved {
+                                let val = (picked as i64 + addend) as u64;
+                                self.write_ptr(backend, target, val)?;
+                            } else {
+                                self.pending_ifunc_slots.push((target, sym_addr, addend));
+                                let val = (sym_addr as i64 + addend) as u64;
+                                self.write_ptr(backend, target, val)?;
+                            }
+                        } else {
+                            let val = (sym_addr as i64 + addend) as u64;
+                            self.write_ptr(backend, target, val)?;
+                        }
                     } else if let Some(name) = sym_name {
                         self.unresolved_relocs.push(UnresolvedReloc {
                             module_name: module_name.to_string(),
@@ -485,6 +625,59 @@ impl AndroidElfLoader {
                     self.write_ptr(backend, target, resolver)?;
                     irelative_relocs.push((target, resolver));
                 }
+                (Arch::Arm64, R_AARCH64_TLS_TPREL64) | (Arch::Arm64, R_AARCH64_TLSDESC) => {
+                    let tls_target = match sym_opt {
+                        Some(sym) if sym.st_shndx != 0 => {
+                            cur_tls_seg.map(|id| (id, (sym.st_value as i64 + addend) as u64))
+                        }
+                        _ => {
+                            if let Some(name) = sym_name {
+                                self.tls_symbols
+                                    .get(name)
+                                    .map(|&(id, off)| (id, (off as i64 + addend) as u64))
+                            } else {
+                                cur_tls_seg.map(|id| (id, addend as u64))
+                            }
+                        }
+                    };
+                    if let Some((seg_id, tls_off)) = tls_target {
+                        let mut tls = self.tls_locals.borrow_mut();
+                        if reloc.r_type == R_AARCH64_TLS_TPREL64 {
+                            let tp_off = tls.get_or_assign_thread_offset(seg_id)?;
+                            self.write_ptr(backend, target, tp_off.wrapping_add(tls_off))?;
+                        } else if let Some(resolver) = tls.descriptor_resolver() {
+                            self.write_ptr(backend, target, resolver)?;
+                            let packed = ((seg_id as u64) << 32) | (tls_off & 0xffff_ffff);
+                            self.write_ptr(backend, target + 8, packed)?;
+                        }
+                    }
+                }
+                (Arch::Arm32, R_ARM_TLS_DTPMOD32)
+                | (Arch::Arm32, R_ARM_TLS_DTPOFF32)
+                | (Arch::Arm32, R_ARM_TLS_TPOFF32) => {
+                    let orig = self.read_ptr(backend, target)? as i32 as i64;
+                    let tls_target = match sym_opt {
+                        Some(sym) if sym.st_shndx != 0 => {
+                            cur_tls_seg.map(|id| (id, (sym.st_value as i64 + orig) as u64))
+                        }
+                        _ => sym_name
+                            .and_then(|n| self.tls_symbols.get(n))
+                            .map(|&(id, off)| (id, (off as i64 + orig) as u64))
+                            .or_else(|| cur_tls_seg.map(|id| (id, orig as u64))),
+                    };
+                    if let Some((seg_id, tls_off)) = tls_target {
+                        let mut tls = self.tls_locals.borrow_mut();
+                        match reloc.r_type {
+                            R_ARM_TLS_DTPMOD32 => self.write_ptr(backend, target, seg_id as u64)?,
+                            R_ARM_TLS_DTPOFF32 => self.write_ptr(backend, target, tls_off)?,
+                            R_ARM_TLS_TPOFF32 => {
+                                let tp_off = tls.get_or_assign_thread_offset(seg_id)?;
+                                self.write_ptr(backend, target, tp_off.wrapping_add(tls_off))?;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 (Arch::Arm32, R_ARM_RELATIVE) => {
                     let orig = self.read_ptr(backend, target)? as i64;
                     self.write_ptr(backend, target, (load_bias as i64 + orig) as u64)?;
@@ -498,7 +691,16 @@ impl AndroidElfLoader {
                         0
                     };
                     if sym_addr != 0 {
-                        self.write_ptr(backend, target, (sym_addr as i64 + orig) as u64)?;
+                        if self.ifunc_resolvers.contains(&sym_addr) {
+                            if let Some(&picked) = self.picked_ifuncs.get(&sym_addr) {
+                                self.write_ptr(backend, target, (picked as i64 + orig) as u64)?;
+                            } else {
+                                self.pending_ifunc_slots.push((target, sym_addr, orig));
+                                self.write_ptr(backend, target, (sym_addr as i64 + orig) as u64)?;
+                            }
+                        } else {
+                            self.write_ptr(backend, target, (sym_addr as i64 + orig) as u64)?;
+                        }
                     } else if let Some(name) = sym_name {
                         self.unresolved_relocs.push(UnresolvedReloc {
                             module_name: module_name.to_string(),
@@ -669,5 +871,30 @@ mod tests {
         assert_eq!(module.name(), "libnative-lib.so");
         assert!(loader.find_module("libc.so").is_some());
         assert!(loader.find_symbol("strlen").is_some());
+    }
+
+    #[test]
+    fn resolve_library_prefers_resolver_for_system_libs_over_sibling() {
+        let tmp = std::env::temp_dir().join(format!("unidbg_rs_elf_resolve_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let app_dir = tmp.join("app");
+        let sdk_dir = tmp.join("sdk");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::create_dir_all(&sdk_dir).unwrap();
+
+        let app_so = app_dir.join("libfoo.so");
+        std::fs::write(&app_so, b"app").unwrap();
+        std::fs::write(app_dir.join("libc.so"), b"device_libc").unwrap();
+        std::fs::write(sdk_dir.join("libc.so"), b"sdk_libc").unwrap();
+        std::fs::write(app_dir.join("libcrypto.so"), b"app_crypto").unwrap();
+        std::fs::write(sdk_dir.join("libcrypto.so"), b"sdk_crypto").unwrap();
+
+        let file = ElfLibraryFile::new(&app_so, vec![sdk_dir]);
+        // System Bionic lib comes from resolver search_dirs
+        assert_eq!(file.resolve_library("libc.so").unwrap().read_bytes().unwrap(), b"sdk_libc");
+        // App library still resolves beside target .so first
+        assert_eq!(file.resolve_library("libcrypto.so").unwrap().read_bytes().unwrap(), b"app_crypto");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

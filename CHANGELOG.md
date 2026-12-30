@@ -5,6 +5,26 @@ All notable changes to `unidbg-rs` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.5] - 2026-12-30
+
+### Added
+- **Android 16 (`sdk36`) Linker, TLS & IFUNC Parity (`unidbg-android`)**:
+  - Added `BionicLinker` (`ld-android.so` / `linker64`), `ThreadLocals` (`PT_TLS`, `R_AARCH64_TLS_TPREL64`, `R_AARCH64_TLSDESC`, `R_ARM_TLS_*`), `STT_GNU_IFUNC` resolution with `__ifunc_arg_t`, `AuxiliaryVector` (`/proc/self/auxv`, `/proc/self/environ`), and `_ZL12g_exit_mutex` reset on exit.
+  - Added high-level `AndroidApp` / `AndroidAppBuilder` facade auto-detecting APK/ELF arch and SDK.
+- **Hardware Debug, Multi-Process & `MAP_SHARED` (`unidbg-api`, `unidbg-android`, `unidbg-unicorn2`)**:
+  - Added `DebugRegisters` (ARMv8 `DBGBVR`/`DBGBCR` & `DBGWVR`/`DBGWCR`), `HardwareDebugController`, GDB RSP `Z1`–`Z4`/`z1`–`z4`, and `ptrace(PTRACE_GETREGSET/SETREGSET, NT_ARM_HW_BREAK/WATCH)` with Unicorn2 inline code-hook guard.
+  - Added `ProcessMemoryImage`, `clone`/`fork`/`vfork`, and `wait4` process isolation/reaping with `dup_fd` handle duplication.
+  - Added `MAP_SHARED` file-backed & anonymous shared mappings (`SharedMapping`, `sys_msync`, `munmap` sync-back).
+- **Frida Bridge, `unidbg-art`, & iOS 18+ Modules (`unidbg-android`, `unidbg-art`, `unidbg-ios`)**:
+  - Added `FridaRunner` & `FridaVfsOverlay` with Frida 17 lazy `Java`/`ObjC`/`Swift` bridge injection.
+  - Added workspace crate `unidbg-art` (`DexFile` parser, Dalvik bytecode `ArtRuntime`, Xposed-style `hook_method`, `ArtApp`, native JNI bridge).
+  - Added `DyldSharedCache`, `IpswArchive` / `DarwinFirmware`, and `DarwinApp` in `unidbg-ios`.
+
+### Fixed
+- **Upstream `unidbg 1.0.0` Compatibility Fixes (`unidbg-api`, `unidbg-android`, `unidbg-ios`)**:
+  - Preferred `AndroidResolver` search dirs over sibling copies for core Bionic libraries (`#807`).
+  - Added `munmap`/`mprotect` page-alignment and `len == 0` checks on Android and Darwin (`#6fb21626`), `MAP_FIXED_NOREPLACE` (`-EEXIST`), `mremap` (`MREMAP_DONTUNMAP` + in-place grow), `madvise(MADV_DONTNEED)`, `ioctl(FIONREAD)` + `-ENOTTY`, `[stack]` label splitting in `/proc/self/maps`, `faccessat`/read-only write refusal (`-EACCES`), and `sig_mask` unwind on call failure.
+
 ## [0.1.4] - 2026-11-29
 
 ### Fixed
